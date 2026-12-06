@@ -2949,7 +2949,7 @@ ORDER BY (metadata->>'chunk_index')::integer;
         }
     ```
 
----
+
 
 8. 整体流程
 
@@ -3172,7 +3172,7 @@ ORDER BY (metadata->>'chunk_index')::integer;
 
 3.  多种方法怎样配合 · 三种组织策略
 
-    1. 并行混合检索 · 让不同线索各自找证据
+    - 并行混合检索 · 让不同线索各自找证据
 
         同一个问题分别查正文词项和向量。关键词一路容易抓住 `B10`，向量一路容易找回“外盒标识”的不同表达。两路都在授权范围内独立取候选，即使其中一路为空，另一路的命中仍能进入结果。
 
@@ -3187,7 +3187,7 @@ ORDER BY (metadata->>'chunk_index')::integer;
 
         **RRF** 根据每条切片在各路的名次计算融合分。假设常数取 60，某切片在两路分别排第 2、第 4，贡献为 `1/62 + 1/64 ≈ 0.0318`。仅在一路排第 1 的切片得 `1/61 ≈ 0.0164`。计算只用名次，无须让 BM25 与余弦相似度采用同一量纲。**0.7 语义 + 0.3 关键词**属于另一种加权方案，应先明确各路分数如何归一化，权重由验证集决定。**模型重排**则读取问题与候选正文再评分，按需接在融合之后。[RRF 定义与计算](https://www.elastic.co/docs/reference/elasticsearch/rest-apis/reciprocal-rank-fusion) · [Elastic 混合检索](https://www.elastic.co/docs/solutions/search/hybrid-search)
 
-    2. 级联检索 · 上一步决定下一步能查哪里
+    - 级联检索 · 上一步决定下一步能查哪里
 
         先用一种方法缩小范围，再在这个范围里做更细的检索。“向量广召回 → 关键词过滤 → 元数据筛选”是一种顺序。人工整理过文件名时，也可以先搜标题再查正文。
 
@@ -3201,7 +3201,7 @@ ORDER BY (metadata->>'chunk_index')::integer;
 
         级联适合用户点名产品、文件或手册的查询。它的代价也很具体。如果正确文件第一步漏选，下一级再精确也看不到那个文件。用户明确指定“只查这份文件”时，这个范围应当保留。文件范围只是系统根据标题推测时，可以另开一条全库切片召回。
 
-    3. 动态路由 · 根据问题选择一条或多条路径
+    - 动态路由 · 根据问题选择一条或多条路径
 
         路由器可以先用 Java 规则实现。用户已指定文件时走文件内检索。存在可靠报价字段且用户问某日价格时查 SQL。用户问自然语言包装描述时走全文加向量。已有图谱、问题又需要沿关系找证据时，才启用图查询。
 
@@ -3219,138 +3219,141 @@ ORDER BY (metadata->>'chunk_index')::integer;
         **这一阶段的出口是合并后的候选列表。** 默认 `ConcatenationDocumentJoiner` 按切片 ID 保留首次出现的记录，再按分数降序排。它适合合并同一检索器对多种问法的命中。若正文 BM25 和向量各给一份排名，可在检索器内先做 RRF，再把已经融合的切片交给 Advisor。下一阶段才拿原问题重新审视这些候选。[Spring AI 默认合并器](https://docs.spring.io/spring-ai/docs/2.1.x/api/org/springframework/ai/rag/retrieval/join/ConcatenationDocumentJoiner.html)
 
 
+
 #### 【检索中】用什么依据找 · 四种基础检索方法
 
-| 方法 | 实际依据 | 适用场景 | 模型调用 |
-|---|---|---|---|
-| 向量检索 | 向量距离、相似度 | “盒子上印的字”匹配“包装标识” | 普通查询需生成查询向量 |
-| 全文检索 | 倒排索引与词项相关度 | B10、SPF18、型号、文件名 | 无需嵌入模型 |
-| 结构化检索 | 字段等值、范围与组合条件 | 已知文件 ID、市场、日期等 | 查询本身无需模型 |
-| 知识图谱检索 | 实体与关系遍历 | 查询不同历史版本之间的共同外盒设计 | 已有实体 ID 时查询无需模型 |
+1. 简介
 
-**1. `VectorStoreDocumentRetriever`：向量检索。** 使用上一章已配置的向量库。下面将授权知识库条件绑定到检索器。
+    | 方法 | 实际依据 | 适用场景 | 模型调用 |
+    |---|---|---|---|
+    | 向量检索 | 向量距离、相似度 | “盒子上印的字”匹配“包装标识” | 普通查询需生成查询向量 |
+    | 全文检索 | 倒排索引与词项相关度 | B10、SPF18、型号、文件名 | 无需嵌入模型 |
+    | 结构化检索 | 字段等值、范围与组合条件 | 已知文件 ID、市场、日期等 | 查询本身无需模型 |
+    | 知识图谱检索 | 实体与关系遍历 | 查询不同历史版本之间的共同外盒设计 | 已有实体 ID 时查询无需模型 |
 
-```java
-static DocumentRetriever vectorRetriever(VectorStore store, String knowledgeId) {
-    var scope = new FilterExpressionBuilder()
-            .eq("knowledge_id", knowledgeId) // 等值过滤，值由服务端授权结果提供。
-            .build(); // 生成 Filter.Expression，此时没有查询数据库。
-    return VectorStoreDocumentRetriever.builder()
-            .vectorStore(store) // 必填，无默认值，复用 PgVectorStore Bean。
-            .filterExpression(scope) // 默认无过滤；本例只查已授权知识库。
-            .topK(20) // 默认 4，每条查询最多返回 20 片。
-            .similarityThreshold(0.0) // 默认 0.0，向量相似度门槛。
-            .build(); // 创建检索器，不发起查询。
-}
+1. **`VectorStoreDocumentRetriever`：向量检索。** 使用上一章已配置的向量库。下面将授权知识库条件绑定到检索器。
 
-// store 与 knowledgeId 由应用提供。
-DocumentRetriever vector = vectorRetriever(store, knowledgeId);
-List<Document> denseHits = vector.retrieve(new Query(question));
-// retrieve 内部构建 SearchRequest → similaritySearch → 查询向量化 → 数据库查询。
-```
+    ```java
+    static DocumentRetriever vectorRetriever(VectorStore store, String knowledgeId) {
+        var scope = new FilterExpressionBuilder()
+                .eq("knowledge_id", knowledgeId) // 等值过滤，值由服务端授权结果提供。
+                .build(); // 生成 Filter.Expression，此时没有查询数据库。
+        return VectorStoreDocumentRetriever.builder()
+                .vectorStore(store) // 必填，无默认值，复用 PgVectorStore Bean。
+                .filterExpression(scope) // 默认无过滤；本例只查已授权知识库。
+                .topK(20) // 默认 4，每条查询最多返回 20 片。
+                .similarityThreshold(0.0) // 默认 0.0，向量相似度门槛。
+                .build(); // 创建检索器，不发起查询。
+    }
 
-提高阈值可能排掉正确证据；增大 topK 能扩大候选集合，但增加后续处理成本。`Query.context` 中的 `VectorStoreDocumentRetriever.FILTER_EXPRESSION` 优先于默认过滤条件，所以必须由服务端生成完整授权条件，不能任由前端或模型覆盖。下文组合方法假定 `Query.context` 不含不可信的过滤覆盖值。[向量检索配置](https://docs.spring.io/spring-ai/reference/api/retrieval-augmented-generation.html#_vectorstoredocumentretriever) · [PgVectorStore](https://docs.spring.io/spring-ai/reference/api/vectordbs/pgvector.html)
+    // store 与 knowledgeId 由应用提供。
+    DocumentRetriever vector = vectorRetriever(store, knowledgeId);
+    List<Document> denseHits = vector.retrieve(new Query(question));
+    // retrieve 内部构建 SearchRequest → similaritySearch → 查询向量化 → 数据库查询。
+    ```
 
-**2. 全文检索：使用 `JdbcTemplate` 执行词项查询。** B10 是色号，不需要先生成向量；用倒排索引找正文包含该词项的切片。`keywordOf` 是应用提供的查询词选择函数，例如本次明确搜索 `B10`；真实项目可以用检索前处理结果生成词项，不应把本例的固定 B10 写成所有问题的规则。
+    提高阈值可能排掉正确证据；增大 topK 能扩大候选集合，但增加后续处理成本。`Query.context` 中的 `VectorStoreDocumentRetriever.FILTER_EXPRESSION` 优先于默认过滤条件，所以必须由服务端生成完整授权条件，不能任由前端或模型覆盖。下文组合方法假定 `Query.context` 不含不可信的过滤覆盖值。[向量检索配置](https://docs.spring.io/spring-ai/reference/api/retrieval-augmented-generation.html#_vectorstoredocumentretriever) · [PgVectorStore](https://docs.spring.io/spring-ai/reference/api/vectordbs/pgvector.html)
 
-```java
-static DocumentRetriever keywordRetriever(JdbcTemplate jdbc, String knowledgeId,
-        Function<Query, String> keywordOf) {
-    return query -> { // 这是 DocumentRetriever.retrieve 的业务实现。
-        String words = keywordOf.apply(query); // 取得本次搜索词，不必是完整问句。
-        if (words == null || words.isBlank()) return List.of(); // 无词时跳过该支路。
-        return jdbc.query("""
-                SELECT v.id, v.content, v.metadata,
-                       ts_rank_cd(v.body_terms, s.q) AS score
-                FROM vector_store v
-                CROSS JOIN plainto_tsquery('simple', ?) AS s(q)
-                WHERE v.metadata->>'knowledge_id' = ?
-                  AND v.body_terms @@ s.q
-                ORDER BY score DESC, v.id
-                LIMIT 20
-                """, chunkMapper(), words, knowledgeId);
-        // query(...) 绑定参数、执行 SQL，RowMapper 将每一行转成 Document。
-        // LIMIT 20 是业务设置，无 Spring AI 默认值；此处没有模型调用。
-    };
-}
+2. **全文检索：使用 `JdbcTemplate` 执行词项查询。** B10 是色号，不需要先生成向量；用倒排索引找正文包含该词项的切片。`keywordOf` 是应用提供的查询词选择函数，例如本次明确搜索 `B10`；真实项目可以用检索前处理结果生成词项，不应把本例的固定 B10 写成所有问题的规则。
 
-// 固定测试问题的关键词已经确认是 B10。
-DocumentRetriever keyword = keywordRetriever(jdbc, knowledgeId, q -> "B10");
-List<Document> keywordHits = keyword.retrieve(new Query(question));
-```
+    ```java
+    static DocumentRetriever keywordRetriever(JdbcTemplate jdbc, String knowledgeId,
+            Function<Query, String> keywordOf) {
+        return query -> { // 这是 DocumentRetriever.retrieve 的业务实现。
+            String words = keywordOf.apply(query); // 取得本次搜索词，不必是完整问句。
+            if (words == null || words.isBlank()) return List.of(); // 无词时跳过该支路。
+            return jdbc.query("""
+                    SELECT v.id, v.content, v.metadata,
+                        ts_rank_cd(v.body_terms, s.q) AS score
+                    FROM vector_store v
+                    CROSS JOIN plainto_tsquery('simple', ?) AS s(q)
+                    WHERE v.metadata->>'knowledge_id' = ?
+                    AND v.body_terms @@ s.q
+                    ORDER BY score DESC, v.id
+                    LIMIT 20
+                    """, chunkMapper(), words, knowledgeId);
+            // query(...) 绑定参数、执行 SQL，RowMapper 将每一行转成 Document。
+            // LIMIT 20 是业务设置，无 Spring AI 默认值；此处没有模型调用。
+        };
+    }
 
-`plainto_tsquery('simple', ...)` 将输入转换成词项查询，多个有效词之间使用 AND；`@@` 判断是否匹配，`ts_rank_cd` 按匹配及词项距离等信息评分。这里的 PostgreSQL 排序不是 BM25。若采用 Elasticsearch，可通过 Spring Data `ElasticsearchOperations.search(NativeQuery, 实体类型)` 执行 `match`/`multi_match`，把 `SearchHit` 中的原 ID、正文、元数据和得分映射成 Spring AI 文档；该方案需要 ES 索引和一致的字段映射。两种全文方案是并列选择。[PostgreSQL 全文查询](https://www.postgresql.org/docs/17/textsearch-controls.html) · [Spring Data Elasticsearch Operations](https://docs.spring.io/spring-data/elasticsearch/reference/elasticsearch/template.html) · [Elasticsearch 评分](https://www.elastic.co/docs/solutions/search/ranking)
+    // 固定测试问题的关键词已经确认是 B10。
+    DocumentRetriever keyword = keywordRetriever(jdbc, knowledgeId, q -> "B10");
+    List<Document> keywordHits = keyword.retrieve(new Query(question));
+    ```
 
-**3. 结构化检索：使用 SQL 直接查字段。** 用户已经在界面选择了一份档案，或者后端已确认色号、市场等条件，就可以直接查字段，不一定再计算向量。这里选取 `file_id` 和 `shade` 已明确的例子；若项目不维护 `shade`，不要增加这一条件，改用全文或文件内向量检索。
+    `plainto_tsquery('simple', ...)` 将输入转换成词项查询，多个有效词之间使用 AND；`@@` 判断是否匹配，`ts_rank_cd` 按匹配及词项距离等信息评分。这里的 PostgreSQL 排序不是 BM25。若采用 Elasticsearch，可通过 Spring Data `ElasticsearchOperations.search(NativeQuery, 实体类型)` 执行 `match`/`multi_match`，把 `SearchHit` 中的原 ID、正文、元数据和得分映射成 Spring AI 文档；该方案需要 ES 索引和一致的字段映射。两种全文方案是并列选择。[PostgreSQL 全文查询](https://www.postgresql.org/docs/17/textsearch-controls.html) · [Spring Data Elasticsearch Operations](https://docs.spring.io/spring-data/elasticsearch/reference/elasticsearch/template.html) · [Elasticsearch 评分](https://www.elastic.co/docs/solutions/search/ranking)
 
-```java
-static DocumentRetriever structuredRetriever(JdbcTemplate jdbc, String knowledgeId,
-        String fileId, String shade) {
-    // fileId 与 shade 是调用方核验过的业务参数，不是任意 SQL 片段。
-    return query -> jdbc.query("""
-            SELECT id, content, metadata, 1.0 AS score
-            FROM vector_store
-            WHERE metadata->>'knowledge_id' = ?
-              AND metadata->>'file_id' = ?
-              AND metadata->>'shade' = ?
-            ORDER BY id
-            LIMIT 20
-            """, chunkMapper(), knowledgeId, fileId, shade);
-    // retrieve 才执行 SQL，返回满足全部条件的切片。
-    // 1.0 是本例的固定分，不代表计算出了向量相似度；ORDER BY id 只是确定返回顺序。
-}
+3. **结构化检索：使用 SQL 直接查字段。** 用户已经在界面选择了一份档案，或者后端已确认色号、市场等条件，就可以直接查字段，不一定再计算向量。这里选取 `file_id` 和 `shade` 已明确的例子；若项目不维护 `shade`，不要增加这一条件，改用全文或文件内向量检索。
 
-DocumentRetriever structured = structuredRetriever(jdbc, knowledgeId, fileId, "B10");
-List<Document> exactHits = structured.retrieve(new Query(question));
-```
 
-这个示例的检索条件全部来自应用，因此 `query` 的文本不参与 SQL；适合确定性的检索请求。结构化条件也可以传给向量检索的 `filterExpression(...)`，实现字段过滤与语义排序。该操作的性能取决于实际字段索引和 SQL 执行计划。
-
-**4. 知识图谱检索：`Neo4jClient` 查关系，再回查证据。** 例如用户问“哪些其他历史版本与美国版共用一种外盒设计？”。以下是可选方案，要求项目先建立 `Version`、`Package` 与 `Chunk` 节点、`USES_PACKAGE` 及 `SUPPORTED_BY` 关系。`Chunk.id` 对应 PostgreSQL 中同一条证据的 ID；源版本 ID 已由应用解析并核验。不要把图谱中尚未构建的关系当作现成数据。
-
-```mermaid
-flowchart LR
-    A[美国历史版] -->|USES_PACKAGE| P[外盒设计]
-    B[其他历史版] -->|USES_PACKAGE| P
-    B -->|SUPPORTED_BY| C[证据切片 ID]
-    C --> D[PostgreSQL 原文]
-```
-
-```java
-static DocumentRetriever graphRetriever(Neo4jClient neo4j, JdbcTemplate jdbc,
-        String knowledgeId, String versionId) {
-    var namedJdbc = new NamedParameterJdbcTemplate(jdbc); // 支持 :ids 集合参数。
-    return query -> {
-        var ids = neo4j.query("""
-                MATCH (v:Version)-[:USES_PACKAGE]->(p:Package)
-                      <-[:USES_PACKAGE]-(other:Version)-[:SUPPORTED_BY]->(c:Chunk)
-                WHERE v.id = $versionId AND v.knowledge_id = $kb
-                  AND other.knowledge_id = $kb AND c.knowledge_id = $kb
-                  AND other <> v
-                RETURN DISTINCT c.id AS id
-                ORDER BY id LIMIT 20
-                """) // 定义 Cypher 查询，未执行。
-                .bind(versionId).to("versionId") // 绑定实体 ID，无默认值。
-                .bind(knowledgeId).to("kb") // 绑定已授权库。
-                .fetch().all().stream() // all() 真正访问 Neo4j。
-                .map(row -> (String) row.get("id")) // 获取证据切片 ID。
-                .toList();
-        if (ids.isEmpty()) return List.of(); // 不构造空 IN 条件。
-        return namedJdbc.query("""
+    ```java
+    static DocumentRetriever structuredRetriever(JdbcTemplate jdbc, String knowledgeId,
+            String fileId, String shade) {
+        // fileId 与 shade 是调用方核验过的业务参数，不是任意 SQL 片段。
+        return query -> jdbc.query("""
                 SELECT id, content, metadata, 1.0 AS score
                 FROM vector_store
-                WHERE metadata->>'knowledge_id' = :kb AND id::text IN (:ids)
+                WHERE metadata->>'knowledge_id' = ?
+                AND metadata->>'file_id' = ?
+                AND metadata->>'shade' = ?
                 ORDER BY id
-                """, Map.of("kb", knowledgeId, "ids", ids), chunkMapper());
-        // 通过原 ID 回查实际切片，再次校验知识库范围。
-    };
-}
+                LIMIT 20
+                """, chunkMapper(), knowledgeId, fileId, shade);
+        // retrieve 才执行 SQL，返回满足全部条件的切片。
+        // 1.0 是本例的固定分，不代表计算出了向量相似度；ORDER BY id 只是确定返回顺序。
+    }
+    DocumentRetriever structured = structuredRetriever(jdbc, knowledgeId, fileId, "B10");
+    List<Document> exactHits = structured.retrieve(new Query(question));
+    ```
+    这个示例的检索条件全部来自应用，因此 `query` 的文本不参与 SQL；适合确定性的检索请求。结构化条件也可以传给向量检索的 `filterExpression(...)`，实现字段过滤与语义排序。该操作的性能取决于实际字段索引和 SQL 执行计划。
 
-DocumentRetriever graph = graphRetriever(neo4j, jdbc, knowledgeId, versionId);
-List<Document> graphHits = graph.retrieve(new Query("哪些其他版本共用这种包装？"));
-```
+4. **知识图谱检索：`Neo4jClient` 查关系，再回查证据。** 例如用户问“哪些其他历史版本与美国版共用一种外盒设计？”。以下是可选方案，要求项目先建立 `Version`、`Package` 与 `Chunk` 节点、`USES_PACKAGE` 及 `SUPPORTED_BY` 关系。`Chunk.id` 对应 PostgreSQL 中同一条证据的 ID；源版本 ID 已由应用解析并核验。不要把图谱中尚未构建的关系当作现成数据。
 
-以上示例返回图谱关系对应的原始证据，未调用 EmbeddingModel。实体识别、关系抽取和图谱构建是其他工作；没有图谱的知识库不能直接使用此方法。[Neo4jClient](https://docs.spring.io/spring-data/neo4j/reference/appendix/neo4j-client.html) · [Cypher MATCH](https://neo4j.com/docs/cypher-manual/current/clauses/match/)
+    ```mermaid
+    flowchart LR
+        A[美国历史版] -->|USES_PACKAGE| P[外盒设计]
+        B[其他历史版] -->|USES_PACKAGE| P
+        B -->|SUPPORTED_BY| C[证据切片 ID]
+        C --> D[PostgreSQL 原文]
+    ```
+
+    ```java
+    static DocumentRetriever graphRetriever(Neo4jClient neo4j, JdbcTemplate jdbc,
+            String knowledgeId, String versionId) {
+        var namedJdbc = new NamedParameterJdbcTemplate(jdbc); // 支持 :ids 集合参数。
+        return query -> {
+            var ids = neo4j.query("""
+                    MATCH (v:Version)-[:USES_PACKAGE]->(p:Package)
+                        <-[:USES_PACKAGE]-(other:Version)-[:SUPPORTED_BY]->(c:Chunk)
+                    WHERE v.id = $versionId AND v.knowledge_id = $kb
+                    AND other.knowledge_id = $kb AND c.knowledge_id = $kb
+                    AND other <> v
+                    RETURN DISTINCT c.id AS id
+                    ORDER BY id LIMIT 20
+                    """) // 定义 Cypher 查询，未执行。
+                    .bind(versionId).to("versionId") // 绑定实体 ID，无默认值。
+                    .bind(knowledgeId).to("kb") // 绑定已授权库。
+                    .fetch().all().stream() // all() 真正访问 Neo4j。
+                    .map(row -> (String) row.get("id")) // 获取证据切片 ID。
+                    .toList();
+            if (ids.isEmpty()) return List.of(); // 不构造空 IN 条件。
+            return namedJdbc.query("""
+                    SELECT id, content, metadata, 1.0 AS score
+                    FROM vector_store
+                    WHERE metadata->>'knowledge_id' = :kb AND id::text IN (:ids)
+                    ORDER BY id
+                    """, Map.of("kb", knowledgeId, "ids", ids), chunkMapper());
+            // 通过原 ID 回查实际切片，再次校验知识库范围。
+        };
+    }
+
+    DocumentRetriever graph = graphRetriever(neo4j, jdbc, knowledgeId, versionId);
+    List<Document> graphHits = graph.retrieve(new Query("哪些其他版本共用这种包装？"));
+    ```
+
+    以上示例返回图谱关系对应的原始证据，未调用 EmbeddingModel。实体识别、关系抽取和图谱构建是其他工作；没有图谱的知识库不能直接使用此方法。[Neo4jClient](https://docs.spring.io/spring-data/neo4j/reference/appendix/neo4j-client.html) · [Cypher MATCH](https://neo4j.com/docs/cypher-manual/current/clauses/match/)
+
 
 #### 多种方法怎样配合 · 三种组合策略
 
@@ -3514,7 +3517,7 @@ List<Document> graphHits = graph.retrieve(new Query("哪些其他版本共用这
     这里的固定 HYBRID 只用来展示一次调用，换成基于当前请求的 `choose` 才是真正动态路由。未部署的后端不注册到 routes。实际项目可让服务端根据已验证的文件选择、报价查询条件或关系查询意图来选择策略，未识别时采用混合检索。权限错误不能通过回退到全库检索绕过。
 
 
-#### 三、检索后增强 · 从候选里选出能引用的证据
+#### 检索后增强 · 从候选里选出能引用的证据
 
 假设前 20 条里已经有美国外盒记录，排第 1 的却是反复写着 `B10` 的零售页。此时再生成一种相似问法，并不能直接判断哪份资料能证明“外盒上怎么写”。检索后处理拿到**用户原始问题和已合并的候选**，可以逐条判断相关性、调整次序，或补上读懂原文所需的表头。接口为 `DocumentPostProcessor.process(query, documents)`。[Spring AI 检索后处理](https://docs.spring.io/spring-ai/reference/api/retrieval-augmented-generation.html#_post_retrieval) · [Advisor 的实际调用顺序](https://github.com/spring-projects/spring-ai/blob/v2.1.0/spring-ai-rag/src/main/java/org/springframework/ai/rag/advisor/RetrievalAugmentationAdvisor.java)
 
@@ -3613,4 +3616,1567 @@ var response = chatClient.prompt()
 var hits = response.context().get(QuestionAnswerAdvisor.RETRIEVED_DOCUMENTS);
 ```
 
-## 工具调用与MCP
+## 工具调用
+
+### Tool Calling 的实现原理与组件
+
+1. 简介
+    **Tool Calling（工具调用）让模型在回答过程中，请求应用执行一个具体的函数。** 以 Spring AI 2.1.0 为例，模型负责选择工具、填写参数，Java 应用负责执行方法，`ToolCallingAdvisor` 负责把执行结果送回模型。理解这套机制，可以顺着三个问题看：**模型怎么知道有哪些工具？模型选中工具后谁来执行？执行完谁决定是否继续？** [docs.spring.io](https://docs.spring.io/spring-ai/reference/api/tools.html?utm_source=chatgpt.com)
+
+2. 整体架构图
+
+    ```mermaid
+    flowchart TD
+        A["ChatClient · 用户请求"] --> B["Prompt · 用户消息与历史消息"]
+
+        subgraph REG["① 工具定义与注册 · Tool Registration"]
+
+            subgraph DEF["工具定义方式"]
+                direction LR
+                D1["@Tool / @ToolParam"]
+                D2["Function / BiFunction<br/>Supplier / Consumer"]
+                D3["自定义 ToolCallback"]
+            end
+
+            subgraph CALLBACK["工具封装"]
+                direction LR
+                C1["MethodToolCallback<br/>方法反射封装"]
+                C2["FunctionToolCallback<br/>函数式接口封装"]
+            end
+
+            D1 --> T["ToolCallbacks.from()"]
+            T --> C1
+            D2 --> C2
+
+            C1 & C2 & D3 --> C["ToolCallback<br/>统一工具接口"]
+
+            C --> TD["ToolDefinition<br/>名称、描述、JSON Schema"]
+            C --> TM["ToolMetadata<br/>直接返回、人工审批"]
+
+            C --> P["ToolCallbackProvider<br/>可选的批量提供方式"]
+
+            C --> R[".tools() / .defaultTools()"]
+            P --> R
+
+            R --> O["ToolCallingChatOptions<br/>本轮可用工具列表"]
+
+            CT[".toolContext()"] --> O
+        end
+
+        B --> REQ["ChatClientRequest"]
+        O --> REQ
+
+        subgraph TCA["ToolCallingAdvisor · 工具调用循环"]
+
+            subgraph MODEL["② 模型调用 · Model Invocation"]
+
+                CH["CallAdvisorChain / StreamAdvisorChain<br/>nextCall() / nextStream()"]
+
+                CH --> M["ChatModel<br/>call() / stream()"]
+
+                M --> API["大模型 API<br/>消息 + 工具定义"]
+
+                API --> CR["ChatResponse"]
+
+                CR --> G["Generation"]
+                G --> AM["AssistantMessage"]
+
+                AM --> CHECK{"ToolExecutionEligibilityChecker<br/>是否需要执行工具？"}
+
+            end
+
+            subgraph EXEC["③ 工具解析与执行 · Tool Execution"]
+
+                MAN["ToolCallingManager<br/>executeToolCalls()"]
+
+                MAN --> DM["DefaultToolCallingManager"]
+
+                DM --> TCALL["AssistantMessage.ToolCall<br/>id、name、arguments"]
+
+                TCALL --> FIND["从本轮 ToolCallback 列表<br/>按工具名称查找"]
+
+                FIND --> EXIST{"找到对应工具？"}
+
+                EXIST -->|是| SAFE["执行条件检查<br/>调用次数限制、人工审批"]
+
+                EXIST -->|否| RES["ToolCallbackResolver<br/>可选的名称解析回退"]
+
+                RES --> SAFE
+
+                SAFE -->|允许执行| CALL["ToolCallback.call<br/>arguments, ToolContext"]
+
+                CALL --> MC["MethodToolCallback"]
+                CALL --> FC["FunctionToolCallback"]
+                CALL --> CC["自定义 ToolCallback"]
+
+                MC --> J["参数反序列化<br/>反射执行 Java Method"]
+
+                FC --> F["参数反序列化<br/>执行 Java 函数"]
+
+                J & F --> RESULT["Java 返回对象"]
+
+                RESULT --> CONV["ToolCallResultConverter<br/>结果序列化"]
+
+                CONV --> STR["String · 工具执行结果"]
+                CC --> STR
+
+                CALL -. 执行异常 .-> ERR["ToolExecutionExceptionProcessor"]
+
+                ERR -->|转换为工具错误响应| STR
+
+            end
+
+            subgraph RET["④ 工具结果处理 · Tool Response"]
+
+                STR --> TR["ToolResponseMessage.ToolResponse<br/>id、name、responseData"]
+
+                TR --> TRM["ToolResponseMessage"]
+
+                TRM --> TER["ToolExecutionResult<br/>conversationHistory / returnDirect"]
+
+                TER --> DIRECT{"returnDirect？"}
+
+                DIRECT -->|false| HISTORY["更新本轮消息历史<br/>AssistantMessage + ToolResponseMessage"]
+
+                HISTORY --> NEXT["构建下一次 ChatClientRequest"]
+
+            end
+
+            CHECK -->|是| MAN
+            NEXT --> CH
+
+        end
+
+        REQ --> CH
+
+        TD -. 提供工具定义 .-> API
+        TM -. 提供执行属性 .-> SAFE
+        O -. 提供可用工具 .-> FIND
+        CT -. 提供应用侧上下文 .-> CALL
+
+        CHECK -->|否| FINAL["返回 ChatClientResponse"]
+        DIRECT -->|true| FINAL
+
+        SAFE -->|需要人工审批| WAIT["退出当前循环<br/>由应用处理审批"]
+        SAFE -->|达到限制且终止| STOP["返回限制响应"]
+
+        WAIT --> FINAL
+        STOP --> FINAL
+
+        FINAL --> OUT[".content() / .chatResponse()<br/>.chatClientResponse()"]
+
+        style REG fill:#3b82f610,stroke:#3b82f6
+        style MODEL fill:#0d948810,stroke:#0d9488
+        style EXEC fill:#f59e0b10,stroke:#d97706
+        style RET fill:#8b5cf610,stroke:#8b5cf6
+    ```
+
+### 工具定义 · 模型怎么知道有哪些工具
+
+1. 简介
+
+    Spring AI 2.1.0 提供**三种常用定义方式**，另外开放了一个底层接口供自定义实现。选哪一种，主要看你手里已有的是普通 Java 方法、函数式对象，还是一套需要自行接入的调用协议。[docs.spring.io](https://docs.spring.io/spring-ai/reference/api/tools.html?utm_source=chatgpt.com)
+
+    | 定义方式 | 适合什么情况 | 谁负责把模型参数转换成 Java 入参 |
+    |---|---|---|
+    | **① `@Tool` 注解** | 方法由自己维护，希望把工具说明直接写在方法上 | Spring AI 自动创建的 `MethodToolCallback` |
+    | **② `MethodToolCallback` 编程式定义** | 已有一个普通方法，希望在接入时指定工具名、说明和执行对象 | 手动构建的 `MethodToolCallback` |
+    | **③ `FunctionToolCallback` 函数式定义** | 已有 `Function`、`Supplier` 等函数式对象或方法引用 | `FunctionToolCallback`，按指定的输入类型转换 |
+    | **④ 直接实现 `ToolCallback`** | 已有自定义协议，或需要自己控制 JSON 解析、调用分发和结果格式 | 自定义实现的 `call(...)` |
+
+    这四种写法最终都要回答同样的两个问题。**模型需要什么信息才能发起调用？Java 收到调用后执行哪段代码？** 第一个问题由 `ToolDefinition` 回答，第二个问题由 `ToolCallback.call(...)` 回答。下面用同一个日期差工具把它们串起来。[docs.spring.io](https://docs.spring.io/spring-ai/docs/2.1.x/api/org/springframework/ai/tool/definition/ToolDefinition.html?utm_source=chatgpt.com)
+
+1. **注解方式** · 用 `@Tool` 声明自己维护的方法
+
+    先把日期运算写成普通 Java 代码。四个示例共用这一段，输入 `2024-02-28`、`2024-03-01`，计算结果都是 `2`。
+
+    ```java
+    import java.time.LocalDate;
+    import java.time.temporal.ChronoUnit;
+
+    class DateMath {
+        public static long between(String start, String end) {
+            return ChronoUnit.DAYS.between(LocalDate.parse(start), LocalDate.parse(end));
+        }
+    }
+    ```
+
+    如果可以直接维护工具类，给方法加 `@Tool`，给参数加 `@ToolParam` 即可。方法型示例假定 Java 编译时保留了参数名（`-parameters`），这样反射可以读到 `start` 和 `end`。[docs.spring.io](https://docs.spring.io/spring-ai/docs/2.1.x/api/org/springframework/ai/tool/annotation/Tool.html?utm_source=chatgpt.com)
+
+    ```java
+    import org.springframework.ai.tool.annotation.Tool;
+    import org.springframework.ai.tool.annotation.ToolParam;
+
+    class DateTools {
+
+        // 工具名默认取方法名 daysBetween。description 帮助模型判断何时使用它。
+        @Tool(description = "计算从开始日期到结束日期经过的天数，同一天返回 0")
+        public long daysBetween(
+                @ToolParam(description = "开始日期，格式 yyyy-MM-dd") String start,
+                @ToolParam(description = "结束日期，格式 yyyy-MM-dd") String end) {
+
+            return DateMath.between(start, end);
+        }
+    }
+    ```
+
+    **加完注解，模型怎样才看得到？** 应用把 `new DateTools()` 传给 `.tools(...)` 后，框架读取标注的方法，把它们转换成回调，再把工具定义随请求交给模型。也可以先用 `ToolCallbacks.from(...)` 将这一步展开，分别检查工具说明和执行结果。[docs.spring.io](https://docs.spring.io/spring-ai/docs/2.1.x/api/org/springframework/ai/support/ToolCallbacks.html?utm_source=chatgpt.com)
+
+    ```java
+    import org.springframework.ai.support.ToolCallbacks;
+    import org.springframework.ai.tool.ToolCallback;
+    import org.springframework.ai.tool.definition.ToolDefinition;
+
+    ToolCallback callback = ToolCallbacks.from(new DateTools())[0]; // 示例类只有一个工具。
+    ToolDefinition definition = callback.getToolDefinition();      // 取出模型可见的说明。
+
+    String name = definition.name();           // daysBetween
+    String purpose = definition.description(); // 工具何时使用、能计算什么
+    String schema = definition.inputSchema();  // JSON Schema，描述 start、end 和必填项
+
+    // 直接在 Java 中执行回调，可以独立验证参数绑定与日期计算，无需请求模型。
+    String result = callback.call("""
+            {"start":"2024-02-28","end":"2024-03-01"}
+            """);                              // 返回字符串 "2"
+    ```
+
+    这里值得区分两种 JSON。`inputSchema()` 描述的是**允许传什么**，例如 `start` 是一个必填字符串。`call(...)` 收到的是**这一次实际传了什么**，例如 `"start":"2024-02-28"`。`@ToolParam` 里的日期格式说明帮助模型填写参数，真正解析并检查日期的是 `LocalDate.parse(...)`。[docs.spring.io](https://docs.spring.io/spring-ai/reference/api/tools.html?utm_source=chatgpt.com)
+
+    **注解属性速查**
+
+    | 属性 | 默认值 | 实际作用 |
+    |---|---|---|
+    | `@Tool.name` | `""`，使用 Java 方法名 | 模型请求调用时使用的名称。同一请求中的工具名须唯一。 |
+    | `@Tool.description` | `""`，使用 Java 方法名 | 告诉模型工具能做什么、什么时候调用。方法名较抽象时，应写明用途。 |
+    | `@ToolParam.description` | `""` | 说明参数含义、单位、格式。例如“开始日期，格式 yyyy-MM-dd”。 |
+    | `@ToolParam.required` | `true` | 标记输入 Schema 中的必填项。设为 `false` 后，Java 方法也应能处理参数缺失的情况。 |
+    | `@Tool.returnDirect` | `false` | 默认将结果送回模型组织回答。设为 `true` 可将工具结果直接返回调用方；同一轮调用多个工具时，需全部开启才会直接返回。 |
+    | `@Tool.resultConverter` | `DefaultToolCallResultConverter.class` | 指定谁将 Java 返回值转换为工具响应字符串。 |
+    | `@Tool.requiresConfirmation` | `false` | **2.1.0 新增。** 设为 `true` 时，默认工具管理器会等待应用提交确认决定再处理调用。 |
+
+    `@Tool` 和 `@ToolParam` 均自 **1.0.0** 提供。[docs.spring.io](https://docs.spring.io/spring-ai/docs/2.1.x/api/org/springframework/ai/tool/annotation/Tool.html?utm_source=chatgpt.com)
+
+2. 方法方式 · 用 `MethodToolCallback` 接入已有 Java 方法
+
+    现在假设已有的工具库只提供 `DateMath.between(...)`。它的源码可以原样保留，应用在接入时决定向模型公开的名称是 `daysBetween`。这里需要做两件事：先构建**工具说明**，再绑定**真正执行的方法**。[docs.spring.io](https://docs.spring.io/spring-ai/docs/2.1.x/api/org/springframework/ai/tool/support/ToolDefinitions.html?utm_source=chatgpt.com)
+
+    ```java
+    import java.lang.reflect.Method;
+    import org.springframework.ai.tool.ToolCallback;
+    import org.springframework.ai.tool.method.MethodToolCallback;
+    import org.springframework.ai.tool.support.ToolDefinitions;
+
+    static ToolCallback methodTool() throws NoSuchMethodException {
+        // 1. 按 Java 方法名和参数类型，定位真正执行的 public 方法。
+        Method method = DateMath.class.getMethod("between", String.class, String.class);
+
+        // 2. 从方法签名生成输入 Schema，再指定模型看到的名称和说明。
+        var definition = ToolDefinitions.builder(method)
+                .name("daysBetween")
+                .description("计算两个 yyyy-MM-dd 日期之间经过的天数，同一天返回 0")
+                .build();
+
+        // 3. 将工具说明与执行入口绑定成一个回调。
+        return MethodToolCallback.builder()
+                .toolDefinition(definition) // 模型看到 daysBetween。
+                .toolMethod(method)         // Java 实际调用 DateMath.between(...)。
+                .build();                   // 本例是静态方法，可以省略 toolObject。
+    }
+    ```
+
+    如果 `between` 是某个服务对象的**实例方法**，构建时还要加 `.toolObject(service)`，框架才知道在哪个实例上调用它。若方法签名和已有注解提供的信息已经够用，`ToolDefinitions.from(method)` 可以直接生成定义。注意两个相近的名字：**`ToolDefinitions.from(method)` 返回工具说明，`ToolCallbacks.from(object)` 返回可执行的回调数组。** [docs.spring.io](https://docs.spring.io/spring-ai/reference/api/tools.html?utm_source=chatgpt.com)
+
+3. 函数方式 · 用 `FunctionToolCallback` 接入函数式对象
+
+    日期差有两个业务参数，Java 的 `Function<I,O>` 只有一个输入位置，因此可以用一个 `DateRange` 同时承载两个日期。这样模型仍然填写 `start`、`end`，Java 函数收到的是一个已经构造好的 `DateRange`。[docs.spring.io](https://docs.spring.io/spring-ai/docs/2.1.x/api/org/springframework/ai/tool/function/FunctionToolCallback.html?utm_source=chatgpt.com)
+
+    ```java
+    import java.util.function.Function;
+    import org.springframework.ai.tool.ToolCallback;
+    import org.springframework.ai.tool.annotation.ToolParam;
+    import org.springframework.ai.tool.function.FunctionToolCallback;
+
+    record DateRange(
+            @ToolParam(description = "开始日期，格式 yyyy-MM-dd") String start,
+            @ToolParam(description = "结束日期，格式 yyyy-MM-dd") String end) {}
+
+    static ToolCallback functionTool() {
+        Function<DateRange, Long> calculate =
+                range -> DateMath.between(range.start(), range.end());
+
+        return FunctionToolCallback.builder("daysBetween", calculate)
+                .description("计算从开始日期到结束日期经过的天数，同一天返回 0")
+                .inputType(DateRange.class) // 用这个类型生成 Schema，并将输入 JSON 读成 DateRange。
+                .build();                   // 得到可注册的 FunctionToolCallback。
+    }
+    ```
+
+    这条链里，`.inputType(DateRange.class)` 同时服务于**定义和执行**。定义时框架据此生成字段说明，执行时框架据此还原 Java 对象。需要精确指定给模型看的 Schema 时，Builder 还提供 `.inputSchema(...)`。[docs.spring.io](https://docs.spring.io/spring-ai/docs/2.1.x/api/org/springframework/ai/tool/function/FunctionToolCallback.Builder.html?utm_source=chatgpt.com)
+
+    | 支持的 Java 接口 | 模型提供什么 | 适合的工具 |
+    |---|---|---|
+    | `Function<I,O>` | 一个输入对象 `I` | 给定起止日期，返回天数。 |
+    | `BiFunction<I,ToolContext,O>` | 一个输入对象 `I`；第二个参数由应用提供 | 根据输入日期和应用传入的用户时区计算结果。两个日期仍放在 `I` 中。 |
+    | `Supplier<O>` | 无业务输入 | 读取服务器当前时间。 |
+    | `Consumer<I>` | 一个输入对象 `I` | 接收一条记录并执行操作，Java 函数本身无返回值。 |
+
+    `FunctionToolCallback` 自 **1.0.0** 提供。`ToolContext` 里的时区、租户 ID 等值可以由应用通过 `.toolContext(...)` 传入，工具执行时直接读取。[docs.spring.io](https://docs.spring.io/spring-ai/docs/2.1.x/api/org/springframework/ai/tool/function/FunctionToolCallback.html?utm_source=chatgpt.com)
+
+4. 底层扩展 · 直接实现 `ToolCallback`
+
+    如果工具已经有自己的调用协议，例如收到 JSON 后需要转发给另一个服务，可以直接实现 `ToolCallback`。最小实现只需覆盖两个方法：`getToolDefinition()` 提供说明，`call(String)` 处理原始 JSON 并返回结果。下面仍做日期运算，便于看到前两种内置回调替你完成了哪些工作。[docs.spring.io](https://docs.spring.io/spring-ai/docs/2.1.x/api/org/springframework/ai/tool/ToolCallback.html?utm_source=chatgpt.com)
+
+    ```java
+    import org.springframework.ai.tool.ToolCallback;
+    import org.springframework.ai.tool.definition.ToolDefinition;
+    import org.springframework.ai.util.json.schema.JsonSchemaGenerator;
+    import tools.jackson.databind.json.JsonMapper;
+
+    class DateCallback implements ToolCallback {
+
+        private final JsonMapper mapper = JsonMapper.builder().build();
+
+        private final ToolDefinition definition = ToolDefinition.builder()
+                .name("daysBetween")
+                .description("计算两个 yyyy-MM-dd 日期之间经过的天数，同一天返回 0")
+                .inputSchema(JsonSchemaGenerator.generateForType(DateRange.class))
+                .build();
+
+        @Override
+        public ToolDefinition getToolDefinition() {
+            return definition; // 准备模型请求时，框架从这里取得工具说明。
+        }
+
+        @Override
+        public String call(String toolInput) {
+            DateRange range = mapper.readValue(toolInput, DateRange.class); // 自己解析输入。
+            long days = DateMath.between(range.start(), range.end());      // 自己选择执行逻辑。
+            return Long.toString(days);                                    // 自己决定输出格式。
+        }
+    }
+    ```
+
+    `getToolMetadata()` 和 `call(String, ToolContext)` 都有默认实现。自定义工具需要读取应用上下文时，可以再覆盖带 `ToolContext` 的重载。`JsonSchemaGenerator.generateForType(...)` 用 Java 类型生成 Schema；对应的方法型入口叫 `generateForMethodInput(method)`。[docs.spring.io](https://docs.spring.io/spring-ai/docs/2.1.x/api/org/springframework/ai/tool/ToolCallback.html?utm_source=chatgpt.com)
+
+5. 定义完成后 · 四种写法怎样进入同一次模型请求
+
+    下面四行是四种**可替换的注册写法**。因为示例公开的名称都叫 `daysBetween`，每次选其中一行即可。`.tools(...)` 支持带注解的普通对象、已经构建好的 `ToolCallback`，也支持批量提供工具的 `ToolCallbackProvider`。[docs.spring.io](https://docs.spring.io/spring-ai/reference/api/tools.html?utm_source=chatgpt.com)
+
+    ```java
+    // 假设 chatModel 支持工具调用。选择上述任一工具作为本次请求的输入。
+    Object tool = new DateTools();       // ① 注解对象
+    // Object tool = methodTool();       // ② 已绑定 Java 方法的回调
+    // Object tool = functionTool();     // ③ 已绑定 Java 函数的回调
+    // Object tool = new DateCallback(); // ④ 自定义回调
+
+    String answer = ChatClient.create(chatModel)
+            .prompt()                    // 创建本次请求。
+            .user("请用工具计算，2024-02-28 到 2024-03-01 相差几天？")
+            .tools(tool)                 // 把所选工具加入本次模型可用的工具集合。
+            .call()                      // 选择同步调用方式。
+            .content();                  // 触发调用，等待工具循环结束并取得回答正文。
+    ```
+
+    若每次请求都使用同一套工具，可在 `ChatClient.builder(chatModel)` 上调用 `.defaultTools(...)`。2.1.0 中，请求级 `.tools(...)` 会追加到客户端默认集合。把回调声明为 `@Bean` 则方便注入和复用，具体哪次模型请求能看到它，仍由注册位置决定。[docs.spring.io](https://docs.spring.io/spring-ai/reference/api/tools.html?utm_source=chatgpt.com)
+
+6. 工具定义与注册组件速查
+
+    工具注解、定义和回调的核心 Maven 开发包是 `org.springframework.ai:spring-ai-model`，客户端入口是 `org.springframework.ai:spring-ai-client-chat`。上述三个常用定义入口 `@Tool`、`MethodToolCallback`、`FunctionToolCallback` 均自 **1.0.0** 提供。[central.sonatype.com](https://central.sonatype.com/artifact/org.springframework.ai/spring-ai-model?utm_source=chatgpt.com)
+
+    | 组件 | 在哪一步用 | 解决什么问题 |
+    |---|---|---|
+    | `ToolDefinition` / `DefaultToolDefinition` | 描述工具 | 保存模型可见的 `name`、`description`、`inputSchema`。后者是默认实现。[docs.spring.io](https://docs.spring.io/spring-ai/docs/2.1.x/api/org/springframework/ai/tool/definition/ToolDefinition.html?utm_source=chatgpt.com) |
+    | `ToolDefinitions` / `JsonSchemaGenerator` | 生成说明 | 前者从 Java `Method` 生成完整工具定义。后者专门生成输入 Schema，可接收方法或 Java 类型。[docs.spring.io](https://docs.spring.io/spring-ai/docs/2.1.x/api/org/springframework/ai/tool/support/ToolDefinitions.html?utm_source=chatgpt.com) |
+    | `ToolCallback` | 封装单个工具 | 同时提供说明入口和执行入口。`MethodToolCallback`、`FunctionToolCallback` 是两个内置实现。[docs.spring.io](https://docs.spring.io/spring-ai/docs/2.1.x/api/org/springframework/ai/tool/ToolCallback.html?utm_source=chatgpt.com) |
+    | `ToolMetadata` / `DefaultToolMetadata` | 配置执行行为 | 保存 `returnDirect`、`requiresConfirmation` 等框架执行属性。编程式定义可通过 `.toolMetadata(...)` 设置。[docs.spring.io](https://docs.spring.io/spring-ai/docs/2.1.x/api/org/springframework/ai/tool/metadata/ToolMetadata.html?utm_source=chatgpt.com) |
+    | `ToolCallResultConverter` / `DefaultToolCallResultConverter` | 执行后转换结果 | 方法或函数返回 `long`、对象、列表后，转换器把它变成工具响应字符串。编程式入口为 `.toolCallResultConverter(...)`。[docs.spring.io](https://docs.spring.io/spring-ai/docs/2.1.x/api/org/springframework/ai/tool/execution/DefaultToolCallResultConverter.html?utm_source=chatgpt.com) |
+    | `ToolContext` | 补充运行时输入 | 应用直接向工具传递时区、租户 ID 等上下文。模型只需填写公开 Schema 中的业务参数。[docs.spring.io](https://docs.spring.io/spring-ai/reference/api/tools.html?utm_source=chatgpt.com) |
+    | `ToolCallbacks` | 转换工具对象 | `ToolCallbacks.from(new DateTools())` 返回 `ToolCallback[]`。一个类声明多个工具时，可以逐个检查名称和 Schema。[docs.spring.io](https://docs.spring.io/spring-ai/docs/2.1.x/api/org/springframework/ai/support/ToolCallbacks.html?utm_source=chatgpt.com) |
+    | `ToolCallbackProvider` | 批量提供工具 | `MethodToolCallbackProvider` 从带注解的方法建立一批回调；`StaticToolCallbackProvider` 包装一批已有回调。统一出口是 `getToolCallbacks()`。[docs.spring.io](https://docs.spring.io/spring-ai/docs/2.1.x/api/org/springframework/ai/tool/ToolCallbackProvider.html?utm_source=chatgpt.com) |
+    | `ToolCallbackResolver` | 运行时按名称查找 | `resolve(name)` 用于从已知工具中按名查找。本轮已显式注册的工具可以直接匹配；2.1.0 默认关闭对本轮集合之外工具的名称回退。[docs.spring.io](https://docs.spring.io/spring-ai/reference/api/tools.html?utm_source=chatgpt.com) |
+
+    回到标题里的问题：**模型知道有哪些工具，是因为本次请求携带了这些工具的 `ToolDefinition`。** 当它返回 `daysBetween` 和两个日期时，应用才会找到对应的 `ToolCallback` 执行。要单独验证自己定义的工具，最直接的两个入口就是 **`getToolDefinition().inputSchema()` 看模型该怎么填，`call(json)` 看 Java 实际怎么算**。[docs.spring.io](https://docs.spring.io/spring-ai/docs/2.1.x/api/org/springframework/ai/tool/ToolCallback.html?utm_source=chatgpt.com)
+
+#### 二、工具注册 · 一次完整的调用怎么写
+
+下面的 `chatModel` 是一个支持工具调用的 `ChatModel`。从构建客户端到取得回答，完整的同步调用链如下。[docs.spring.io](https://docs.spring.io/spring-ai/reference/api/tools.html?utm_source=chatgpt.com)
+
+```java
+import org.springframework.ai.chat.client.ChatClient;
+import org.springframework.ai.chat.model.ChatModel;
+
+static String ask(ChatModel chatModel) {
+    ChatClient client = ChatClient.builder(chatModel) // 选择与哪个模型通信。
+            .build();                                // 构建客户端，此时没有请求模型。
+
+    return client.prompt()                           // 创建本次请求。
+            .user("请用工具计算，2024-02-28 到 2024-03-01 相差几天？")
+            .tools(new DateTools())                  // 把这个对象上标注的工具加入本次请求。
+            .call()                                  // 选择同步调用方式。
+            .content();                              // 触发执行，等待工具循环结束，取最终回答正文。
+}
+```
+
+这里有两个容易混在一起的 `call`。**`ChatClient` 链上的 `.call()` 选择同步模式，`ToolCallback.call(...)` 才执行 Java 工具。** 如果希望同一个客户端的每次请求都能使用 `DateTools`，可以在 `build()` 前调用 `.defaultTools(new DateTools())`。在 2.1.0 中，请求上的 `.tools(...)` 会在客户端默认工具的基础上追加。[docs.spring.io](https://docs.spring.io/spring-ai/reference/api/chatclient.html?utm_source=chatgpt.com)
+
+#### 三、工具执行 · 从第一次模型响应到最终回答
+
+上面的 Java 代码只取了一次 `.content()`，内部却可能请求模型多次。图中展示默认的结果回传路径。[docs.spring.io](https://docs.spring.io/spring-ai/docs/2.1.x/api/org/springframework/ai/chat/client/advisor/ToolCallingAdvisor.html?utm_source=chatgpt.com)
+
+```mermaid
+flowchart TD
+    A["ChatClient 收到问题和可用工具"] --> B["ToolCallingAdvisor 经 ChatModel 请求模型"]
+    B --> C{"模型返回什么？"}
+    C -->|"普通回答"| D["结束，返回回答"]
+    C -->|"工具名和参数"| E["ToolCallingManager 找到对应的 ToolCallback"]
+    E --> F["MethodToolCallback 执行 Java 方法"]
+    F --> G["把工具调用及其结果加入本轮消息"]
+    G --> B
+```
+
+用刚才的日期问题走一遍，就能看到各组件之间实际传的是什么。
+
+| 顺序 | 谁在工作 | 本步的输入与输出 |
+|---|---|---|
+| 1 | `ChatModel` | 把用户问题和工具定义发给模型。模型可以直接回答，也可以请求调用 `daysBetween`。[docs.spring.io](https://docs.spring.io/spring-ai/reference/api/tools/chatmodel-tool-calling.html?utm_source=chatgpt.com) |
+| 2 | 模型 → `AssistantMessage` | 假设模型选择调用工具，响应中会带调用 ID、工具名 `daysBetween` 和参数 `{"start":"2024-02-28","end":"2024-03-01"}`。此时 Java 方法还没有执行。[docs.spring.io](https://docs.spring.io/spring-ai/docs/2.1.x/api/org/springframework/ai/chat/messages/AssistantMessage.ToolCall.html?utm_source=chatgpt.com) |
+| 3 | `ToolCallingAdvisor` → `ToolCallingManager` | Advisor 发现工具请求，调用 `executeToolCalls(prompt, response)`。默认实现 `DefaultToolCallingManager` 按工具名查找本次请求中的回调并执行。[docs.spring.io](https://docs.spring.io/spring-ai/docs/2.1.x/api/org/springframework/ai/model/tool/ToolCallingManager.html?utm_source=chatgpt.com) |
+| 4 | `MethodToolCallback` | 将两个日期字符串传给 Java 方法。方法返回 `2`，结果转换器把它转成工具响应内容。`ToolResponseMessage` 携带该结果，通过调用 ID 对应到刚才的请求。[docs.spring.io](https://docs.spring.io/spring-ai/docs/2.1.x/api/org/springframework/ai/tool/method/MethodToolCallback.html?utm_source=chatgpt.com) |
+| 5 | `ToolCallingAdvisor` → `ChatModel` | 把原问题、模型发出的工具请求和工具结果一起送回模型。模型据此回答“两天”。如果模型又请求另一个工具，就继续循环。[docs.spring.io](https://docs.spring.io/spring-ai/reference/api/tools/chatmodel-tool-calling.html?utm_source=chatgpt.com) |
+
+所以，这个例子走完默认路径是 **两次模型调用、一次 Java 方法调用**。第一次模型调用决定“用哪个工具、填什么参数”，第二次模型调用根据真实结果组织回答。若模型第一轮就直接回答，Java 工具的执行次数就是零。[docs.spring.io](https://docs.spring.io/spring-ai/reference/api/tools.html?utm_source=chatgpt.com)
+
+#### 四、组件与版本速查
+
+下表按 Spring AI 官方 Java API 的 `Since` 标记列版本。Maven `groupId` 均为 `org.springframework.ai`。[GitHub](https://github.com/spring-projects/spring-ai/blob/main/pom.xml?utm_source=chatgpt.com)
+
+| 组件 | Maven `artifactId` | 加入版本 | 主要职责 |
+|---|---|---|---|
+| `@Tool`、`@ToolParam` | `spring-ai-model` | 1.0.0 | 声明工具及参数。参数默认必填。[docs.spring.io](https://docs.spring.io/spring-ai/docs/2.1.x/api/org/springframework/ai/tool/annotation/Tool.html?utm_source=chatgpt.com) |
+| `ToolDefinition`、`ToolCallback` | `spring-ai-model` | 1.0.0 | 前者描述工具契约，后者提供取得定义和执行工具的统一入口。[docs.spring.io](https://docs.spring.io/spring-ai/docs/2.1.x/api/org/springframework/ai/tool/definition/ToolDefinition.html?utm_source=chatgpt.com) |
+| `MethodToolCallback`、`FunctionToolCallback` | `spring-ai-model` | 1.0.0 | 分别把 Java 方法和函数式对象适配成工具。[docs.spring.io](https://docs.spring.io/spring-ai/docs/2.1.x/api/org/springframework/ai/tool/method/MethodToolCallback.html?utm_source=chatgpt.com) |
+| `ToolCallingManager`、`ToolExecutionResult` | `spring-ai-model` | 1.0.0 | 前者执行本轮工具请求，后者提供包含工具结果的消息历史，以及是否直接返回的标志。[docs.spring.io](https://docs.spring.io/spring-ai/docs/2.1.x/api/org/springframework/ai/model/tool/ToolCallingManager.html?utm_source=chatgpt.com) |
+| `ToolCallingAdvisor` | `spring-ai-client-chat` | **2.0.0** | 在 `ChatClient` 的 Advisor 链中驱动整个循环。使用默认配置并注册工具时，由框架自动接入。[docs.spring.io](https://docs.spring.io/spring-ai/docs/2.1.x/api/org/springframework/ai/chat/client/advisor/ToolCallingAdvisor.html?utm_source=chatgpt.com) |
+
+读代码时还有两个开关值得认出来。**`@Tool(returnDirect = true)`** 控制执行之后怎么办，默认 `false`，即把结果送回模型。如果同一轮请求了多个工具，只有它们全部设为 `true` 时才直接返回。**`@Tool(requiresConfirmation = true)`** 控制执行之前怎么办，这是 **2.1.0** 加入的属性，默认 `false`；开启后，默认管理器会暂停，等待应用提交确认决定。[docs.spring.io](https://docs.spring.io/spring-ai/reference/api/tools.html?utm_source=chatgpt.com)
+
+### 工具执行 · 从第一次模型响应到最终回答
+
+沿用上一节的问题：“2024-02-28 到 2024-03-01 相差几天？结束日期是星期几？”客户端可以看到四个日期工具。假设模型在第一次回复里选了 `daysBetween` 和 `dayOfWeek`，两者都采用默认值 `returnDirect = false`。这条路径会有 **两次模型调用、两次 Java 工具调用**。第二次请求模型时，两个计算结果都已经在消息历史里。[Spring AI 工具调用循环](https://docs.spring.io/spring-ai/reference/api/tools/chatmodel-tool-calling.html)
+
+1. **谁驱动工具调用循环**
+
+    `ChatClient` 注册工具后，默认由 `ToolCallingAdvisor` 驱动循环。`ChatModel` 每次向模型发出一个请求，`ToolCallingManager` 执行一次回复中请求的那一批工具。图中的 `ToolCall` 可以有多项，同一工具也可以用不同参数被请求多次。[工具调用架构](https://docs.spring.io/spring-ai/reference/api/tools.html) · [ToolCallingManager API](https://docs.spring.io/spring-ai/docs/2.1.x/api/org/springframework/ai/model/tool/ToolCallingManager.html)
+
+    ```mermaid
+    flowchart TD
+        C["ChatClient 发起请求"] --> A["ToolCallingAdvisor 进入下一段调用链"]
+        A --> M["ChatModel 返回 ChatResponse"]
+        M --> H{"hasToolCalls()"}
+        H -->|"否"| F["返回模型回答"]
+        H -->|"是，一项或多项"| B["ToolCallingManager.executeToolCalls()"]
+        B -->|"本批获准执行"| K["逐项按工具名找到 ToolCallback"]
+        subgraph G["同一条模型回复请求的两项工具"]
+            D["MethodToolCallback 调用 daysBetween"]
+            W["FunctionToolCallback 调用 dayOfWeek"]
+        end
+        K --> D
+        K --> W
+        D --> T["ToolExecutionResult 汇集本批结果"]
+        W --> T
+        T --> R{"returnDirect()"}
+        R -->|"整批直接返回"| O["返回工具结果"]
+        R -->|"回传模型，默认"| P["用 conversationHistory() 组成下一次 Prompt"]
+        P --> A
+        B -->|"本批需要确认"| V["Advisor 返回待确认的 ChatResponse"]
+        V -->|"应用提交本批各项决定"| X["管理器执行获准项，为拒绝项写入说明"]
+        X --> T
+    ```
+
+2. **跟一遍消息，看看结果怎样对应到调用**
+
+    下表的 `c1`、`c2` 是示意用的调用 ID。工具名决定执行哪段 Java 代码，调用 ID 把一次请求和它的结果配成一对。即使模型两次选中 `daysBetween`，也能分清哪个结果属于哪组日期。[工具请求结构](https://docs.spring.io/spring-ai/docs/2.1.x/api/org/springframework/ai/chat/messages/AssistantMessage.ToolCall.html) · [工具响应结构](https://docs.spring.io/spring-ai/docs/2.1.x/api/org/springframework/ai/chat/messages/ToolResponseMessage.ToolResponse.html)
+
+    | 顺序 | 组件与方法 | 本例传递的数据 |
+    |---|---|---|
+    | ① 发送问题 | `ChatClient.prompt().user(...).call().chatResponse()` | 应用提交日期问题。模型收到问题和本次可用工具的名称、说明、参数 Schema。 |
+    | ② 接到工具请求 | `ChatResponse.hasToolCalls()`、`AssistantMessage.getToolCalls()` | 模型返回两项请求。示例为 `c1 → daysBetween({"start":"2024-02-28","end":"2024-03-01"})` 和 `c2 → dayOfWeek({"date":"2024-03-01"})`。后者假设函数的入参字段名为 `date`。 |
+    | ③ 执行 Java | `ToolCallingManager.executeToolCalls(prompt, reply)` → 对应的 `ToolCallback.call(...)` | 方法型回调把开始、结束日期交给 `DateTools.daysBetween`。函数型回调把结束日期交给计算星期的函数。两个结果分别是 2 天、星期五。 |
+    | ④ 写入工具响应 | `ToolCallResultConverter.convert(...)` → `ToolResponseMessage` | 回调将返回值转成工具响应文本。管理器组装回复，每项都带 `id`、`name` 和 `responseData`。星期几的具体文本格式由该工具决定。 |
+    | ⑤ 再次询问模型 | `result.conversationHistory()` → 下一次模型请求 | 消息包括原问题、带两项调用的助手消息、两项工具结果。模型可以据此回答“相差 2 天，结束日期是星期五”，也可以继续请求工具。 |
+
+    若模型第一轮就给出普通回答，应用只请求模型 **1 次**，工具执行 **0 次**。若模型先问日期差，看到结果后才请求星期几，再根据结果回答，则是 **3 次模型调用、2 次工具调用**。调用次数取决于模型把请求分在几轮，以及工具的返回设置。[同步循环与直接返回](https://docs.spring.io/spring-ai/reference/api/tools/chatmodel-tool-calling.html)
+
+3. **展开 Java 调用链**
+
+    在普通 `ChatClient` 请求里，上一节的 `.call().content()` 就能取得最终正文。想看清 Advisor 每一轮在做什么，可以直接用 `ChatModel` 写出等价的同步主流程。这里传入已配置的模型、管理器和上一节构建的工具集合，日期工具均使用默认的免确认设置。[ChatModel 工具调用](https://docs.spring.io/spring-ai/reference/api/tools/chatmodel-tool-calling.html) · [工具执行结果 API](https://docs.spring.io/spring-ai/docs/2.1.x/api/org/springframework/ai/model/tool/ToolExecutionResult.html)
+
+    ```java
+    import java.util.List;
+
+    import org.springframework.ai.chat.model.ChatModel;
+    import org.springframework.ai.chat.model.ChatResponse;
+    import org.springframework.ai.chat.prompt.Prompt;
+    import org.springframework.ai.model.tool.ToolCallingChatOptions;
+    import org.springframework.ai.model.tool.ToolCallingManager;
+    import org.springframework.ai.model.tool.ToolExecutionResult;
+    import org.springframework.ai.tool.ToolCallback;
+
+    static ChatResponse askWithTools(ChatModel model, ToolCallingManager manager,
+            List<ToolCallback> tools, String question) {
+
+        // 这里直接使用 ChatModel。传入本次请求所需的完整工具集合。
+        var options = ToolCallingChatOptions.builder()
+                .toolCallbacks(tools)                 // 绑定工具回调，供模型获取定义、管理器执行。
+                .build();                             // 生成选项。此时尚未调用模型或工具。
+        var prompt = new Prompt(question, options);   // 初次请求携带用户问题和工具选项。
+        ChatResponse reply = model.call(prompt);      // 请求模型一次，拿到回答或工具请求。
+
+        while (reply.hasToolCalls()) {                // 同一条回复只要包含一项工具请求就进入循环。
+            var result = manager.executeToolCalls(prompt, reply); // 执行这条回复请求的整批工具。
+
+            if (result.returnDirect()) {              // 本批所有工具都要求直接返回时成立。
+                var outputs = ToolExecutionResult.buildGenerations(result); // 将工具结果转成响应项。
+                return new ChatResponse(outputs, reply.getMetadata());
+            }
+
+            // 默认路径。保留已有消息、刚才的助手调用和工具响应，沿用工具选项。
+            prompt = new Prompt(result.conversationHistory(), options);
+            reply = model.call(prompt);               // 模型可作答，也可提出下一批调用。
+        }
+        return reply;                                 // 当前回复是普通回答，循环结束。
+    }
+    ```
+
+4. **需要人工确认时，执行停在哪里**
+
+    `@Tool(requiresConfirmation = true)` 在 **2.1.0** 加入。默认策略下，只要回复里有一项需要确认，管理器就会在本批任何工具执行之前抛出 `ToolCallConfirmationRequiredException`。使用 `ChatClient` 时，Advisor 捕获它并交回一份待确认的 `ChatResponse`。应用用 `.call().chatResponse()` 读取整份响应，单取 `.content()` 可能只得到空正文。直接使用上面的手动循环时，异常交给调用方处理。[工具确认与恢复](https://docs.spring.io/spring-ai/reference/api/tools/tool-call-confirmation.html)
+
+    | 时机 | 方法 | 应用要做的事 |
+    |---|---|---|
+    | 识别暂停 | `ToolCallDecisions.awaitingDecision(reply)` | 返回触发确认的调用键。普通响应返回空列表。应用保留这次请求和原始回复，等待决定。 |
+    | 展示调用 | `reply.getResult().getOutput().getToolCalls()`、`ToolCallDecisions.toolCallKeys(message)` | 按顺序展示工具名、参数和对应键。键通常是调用 ID。ID 缺失或重复时，框架用 `#0`、`#1` 等位置键区分。 |
+    | 提交决定 | `ToolCallDecisions.of(...)` | 用 `ToolCallDecision.allow(key)` 或 `deny(key, message)` 记录决定。决定须覆盖原回复里的**每一项调用**，包括同批中原先无须确认的工具。 |
+    | 恢复执行 | `manager.executeToolCalls(prompt, reply, decisions)` | 传回保存的原请求、原回复和决定。获准的工具执行，拒绝项以说明作为结果。然后按 `result.returnDirect()` 选择直接返回或将结果回传模型。 |
+
+#### 四、组件与版本速查
+
+以下按执行时要查的问题排列。版本列记录组件或指定能力首次提供的正式版本。Maven 坐标的 `groupId` 均为 `org.springframework.ai`。例如，`ToolCallingManager` 分两行列出。执行工具的接口在 **1.0.0** 已有，接收审批决定的重载在 **2.1.0** 加入。[管理器接口与重载版本](https://docs.spring.io/spring-ai/docs/2.1.x/api/org/springframework/ai/model/tool/ToolCallingManager.html)
+
+| 想查什么 | 组件或方法 | Maven artifactId | 加入版本 |
+|---|---|---|---|
+| 怎样声明方法和参数 | `@Tool` 标记方法，`@ToolParam` 描述输入。工具名默认取方法名，参数默认必填。[工具注解](https://docs.spring.io/spring-ai/docs/2.1.x/api/org/springframework/ai/tool/annotation/Tool.html) · [参数注解](https://docs.spring.io/spring-ai/docs/2.1.x/api/org/springframework/ai/tool/annotation/ToolParam.html) | `spring-ai-model` | 1.0.0 |
+| 模型能看到什么 | `ToolDefinition` 保存工具名、说明和输入 Schema。`ToolCallback.getToolDefinition()` 取出这份说明。[工具定义](https://docs.spring.io/spring-ai/docs/2.1.x/api/org/springframework/ai/tool/definition/ToolDefinition.html) | `spring-ai-model` | 1.0.0 |
+| 谁真正执行 Java | `ToolCallback.call(...)` 是统一入口。`MethodToolCallback` 执行绑定的方法，`FunctionToolCallback` 调用绑定的函数式对象。[方法回调](https://docs.spring.io/spring-ai/docs/2.1.x/api/org/springframework/ai/tool/method/MethodToolCallback.html) · [函数回调](https://docs.spring.io/spring-ai/docs/2.1.x/api/org/springframework/ai/tool/function/FunctionToolCallback.html) | `spring-ai-model` | 1.0.0 |
+| 怎样取得一组回调 | `ToolCallbacks.from(...)` 从注解对象生成回调数组。`ToolCallbackProvider.getToolCallbacks()` 让一个提供器交出一组回调。[工具集合](https://docs.spring.io/spring-ai/docs/2.1.x/api/org/springframework/ai/support/ToolCallbacks.html) · [提供器](https://docs.spring.io/spring-ai/docs/2.1.x/api/org/springframework/ai/tool/ToolCallbackProvider.html) | `spring-ai-model` | 1.0.0 |
+| 工具在哪些请求可见 | `ChatClient.Builder.defaultTools(...)` 配客户端默认工具，`ChatClientRequestSpec.tools(...)` 给当前请求追加工具。[客户端注册入口](https://docs.spring.io/spring-ai/reference/api/tools.html) | `spring-ai-client-chat` | 方法名 1.0.0，多种工具来源统一接入 2.0.0 |
+| 应用怎样传入工具和上下文 | `ToolCallingChatOptions` 承载底层请求的工具选项。`ToolContext.getContext()` 让工具读取应用传入的时区等数据。[工具选项](https://docs.spring.io/spring-ai/docs/2.1.x/api/org/springframework/ai/model/tool/ToolCallingChatOptions.html) · [工具上下文](https://docs.spring.io/spring-ai/docs/2.1.x/api/org/springframework/ai/chat/model/ToolContext.html) | `spring-ai-model` | 1.0.0 |
+| 谁决定是否再请求模型 | `ToolCallingAdvisor` 驱动 `ChatClient` 的工具调用循环。1.x 中这段循环由各模型实现处理。[Advisor API](https://docs.spring.io/spring-ai/docs/2.1.x/api/org/springframework/ai/chat/client/advisor/ToolCallingAdvisor.html) · [架构变化](https://docs.spring.io/spring-ai/reference/api/tools/chatmodel-tool-calling.html) | `spring-ai-client-chat` | **2.0.0** |
+| 谁执行一批调用 | `ToolCallingManager.executeToolCalls(prompt, reply)` 是执行入口，`DefaultToolCallingManager` 是默认实现。[管理器 API](https://docs.spring.io/spring-ai/docs/2.1.x/api/org/springframework/ai/model/tool/ToolCallingManager.html) | `spring-ai-model` | 1.0.0 |
+| Java 返回值如何进入消息 | `ToolCallResultConverter.convert(...)` 将方法或函数的返回值转成文本。`ToolResponseMessage` 承载带调用 ID 的工具响应。[结果转换器](https://docs.spring.io/spring-ai/docs/2.1.x/api/org/springframework/ai/tool/execution/ToolCallResultConverter.html) · [工具响应消息](https://docs.spring.io/spring-ai/docs/2.1.x/api/org/springframework/ai/chat/messages/ToolResponseMessage.html) | `spring-ai-model` | 1.0.0 |
+| 执行完怎样取结果 | `ToolExecutionResult.conversationHistory()` 取下一次请求需要的消息，`returnDirect()` 判断本批结果是否直接返回。[执行结果](https://docs.spring.io/spring-ai/docs/2.1.x/api/org/springframework/ai/model/tool/ToolExecutionResult.html) | `spring-ai-model` | 1.0.0 |
+| 审批决定怎样传回 | `ToolCallConfirmationPolicy` 判定是否需要确认，`ToolCallDecision` 表示单项决定，`ToolCallDecisions` 汇总整批决定，并作为 `executeToolCalls(...)` 的第三个参数。[确认机制](https://docs.spring.io/spring-ai/reference/api/tools/tool-call-confirmation.html) | `spring-ai-model` | **2.1.0** |
+
+**执行环节的常用默认值**
+
+| 设置 | 2.1.0 默认值 | 改动后会怎样 |
+|---|---|---|
+| `@Tool.returnDirect` | `false` | 默认把结果送回模型。设为 `true` 可直接交回工具结果。同批多项工具都设为 `true` 时才走直接返回分支。[直接返回](https://docs.spring.io/spring-ai/reference/api/tools/chatmodel-tool-calling.html) |
+| `@Tool.requiresConfirmation` | `false` | 按默认策略，设为 `true` 会在执行本批工具之前暂停。Spring Boot 全局配置 `spring.ai.tools.confirmation.enabled` 默认是 `true`，表示管理器会遵循工具上的标记。[确认策略与默认值](https://docs.spring.io/spring-ai/reference/api/tools/tool-call-confirmation.html) |
+| `maxCallsPerTool` / `maxTotalToolCalls` | `40` / `150` | 设置一次用户提问内单个工具和全部工具的调用上限。计数依据是本轮的工具调用，单次模型回复可以请求多项。[调用上限](https://docs.spring.io/spring-ai/reference/api/tools.html#_tool_call_limits) |
+
+
+## MCP 协议
+
+本章采用 **Spring AI 2.1.0、MCP Java SDK 2.2.0**，运行代码分在两个 Spring Boot 应用里。服务端提供日期方法，宿主已配置支持 Tool Calling 的 `ChatModel`。两端可用同一份 `org.springframework.ai:spring-ai-bom:2.1.0` 管理 Spring AI 依赖。文末另列旧版接入方式。[Spring AI 2.1.0 发布说明](https://spring.io/blog/2026/11/20/spring-ai-2-1-0-GA-available-now/)
+
+1. 先看调用图 · 模型、宿主和服务端各做什么
+
+    **Host 是整个宿主应用**，例如桌面助手、IDE、云平台上的智能体，或自己编写的 Java 聊天应用。宿主里的 `ChatClient` 面向模型，**MCP Client** 则面向 MCP Server。一个宿主可以配置多个服务连接，例如日历和地图各一条。**MCP Server** 管理自己提供的工具、资源和提示模板，并在收到对应请求时处理它们。[三种角色](https://modelcontextprotocol.io/docs/2026-07-28/learn/architecture)
+
+    ```mermaid
+    flowchart TD
+        subgraph HOST["宿主应用 · Spring AI"]
+            H["ChatClient 注册工具提供器"]
+            D["SyncMcpToolCallbackProvider 解析可用工具"]
+            A["ToolCallingAdvisor 驱动模型调用"]
+            Q{"ChatResponse.hasToolCalls()"}
+            M["ToolCallingManager 执行本批调用"]
+            C["SyncModernMcpToolCallback.call()"]
+            SDK["McpSyncClient 发送协议请求"]
+            T["ToolExecutionResult 收集工具响应"]
+            Z["返回模型回答"]
+        end
+        subgraph SERVER["日期服务 · MCP Server"]
+            L["tools/list 列出工具定义"]
+            F["tools/call 路由到 daysBetween"]
+        end
+        H --> D
+        D -->|"需要读取工具目录"| L
+        L -->|"名称、说明、参数 Schema"| D
+        D -->|"将可见工具定义用于模型请求"| A
+        A --> MODEL["ChatModel 调用大模型"]
+        MODEL --> Q
+        Q -->|"普通回复"| Z
+        Q -->|"请求 calendar_daysBetween"| M
+        M --> C --> SDK
+        SDK -->|"原名 daysBetween 和两个日期"| F
+        F -->|"结果经 SDK 和回调传回"| T
+        T -->|"默认回传模型"| A
+    ```
+
+    图中有两次容易混淆的操作。**`tools/list` 是问“你提供什么”**，拿到的是名字、说明和参数格式，目录可按配置缓存。**`tools/call` 是说“用这组参数执行一次”**，此时日期服务才做运算。即使本轮模型直接给出回答，也可能已经解析过工具目录。[协议工具定义](https://modelcontextprotocol.io/specification/2026-07-28/server/tools) · [Spring AI 客户端的工具发现](https://docs.spring.io/spring-ai/reference/api/mcp/mcp-client-boot-starter-docs.html)
+
+
+
+2. 服务端提供什么 · Tools、Resources、Prompts
+
+    | 服务端能力 | 常用协议方法 | 日期服务可以提供什么 | 宿主取得什么 |
+    |---|---|---|---|
+    | **Tools 工具** | `tools/list`、`tools/call` | `daysBetween(start, end)`，执行日期差计算 | 先取得工具定义，执行后取得结果。例如相差 `2` 天。 |
+    | **Resources 资源** | `resources/list`、`resources/read` | `calendar://rules/day-count`，读取“同一天算 0 天”的说明 | 按 URI 取得资源内容。宿主可展示内容，或选入本次模型上下文。 |
+    | **Prompts 提示模板** | `prompts/list`、`prompts/get` | `explain-date-range`，根据开始、结束日期生成统一的问法 | 得到填入参数后的消息。由宿主决定是否用它发起模型请求。 |
+
+    上一章的 `ToolCallbackProvider` 接入的是第一行。发布了规则资源或提示模板之后，要在聊天里用到它，还要由宿主去读或选用。云平台、桌面软件和 Java 应用都可以充当宿主；它们可以连接同一个日期服务。[协议的三种服务端能力](https://modelcontextprotocol.io/docs/2026-07-28/learn/architecture)
+
+### 发布工具 · 日期方法怎样出现在远程目录里
+
+1. **选开发包并打开 HTTP 端点**
+
+    服务端引入 `org.springframework.ai:spring-ai-starter-mcp-server-webmvc`。这个 Starter 已包含 `spring-ai-mcp-annotations`。示例只做日期运算，服务端可以独立启动，无需给它配置模型。以下是**服务端应用**的 `application.yml`。[WebMVC 服务端配置](https://docs.spring.io/spring-ai/reference/api/mcp/mcp-modern-server-boot-starter-docs.html) · [注解开发包](https://docs.spring.io/spring-ai/reference/api/mcp/mcp-annotations-overview.html)
+    
+    ```yaml
+    server:
+      address: 127.0.0.1            # 两个进程在同一台机器上运行。
+      port: 8081                    # 示例端口，宿主连接这里。
+    spring:
+      ai:
+        mcp:
+          server:
+            name: calendar-service  # 对端发现服务时看到的服务名称。
+            protocol: MODERN        # 显式选择 2026-07-28 协议。
+            type: SYNC              # 默认 SYNC，与下面普通 Java 返回值配套。
+            modern:
+              mcp-endpoint: /mcp    # 默认 /mcp。工具发现和调用共用此端点。
+    ```
+
+2. **新工具可以直接用 `@McpTool` 发布**
+
+    下面的类放在服务端 Spring Boot 主类的组件扫描范围内。编译时保留 Java 参数名（`-parameters`），这样生成的参数 Schema 可以沿用 `start` 和 `end`。[服务端注解](https://docs.spring.io/spring-ai/reference/api/mcp/mcp-annotations-server.html)
+
+    ```java
+    import java.time.LocalDate;
+    import java.time.temporal.ChronoUnit;
+    import org.springframework.ai.mcp.annotation.McpTool;
+    import org.springframework.ai.mcp.annotation.McpToolParam;
+    import org.springframework.stereotype.Component;
+
+    @Component  // 让 Spring 管理这个对象。MCP 服务端的注解扫描默认开启。
+    public class CalendarTools {
+
+        // name 省略时取方法名。description 会进入工具目录，供宿主和模型使用。
+        @McpTool(name = "daysBetween", description = "计算从开始日期到结束日期经过的天数，同一天为 0")
+        public long daysBetween(
+                @McpToolParam(description = "开始日期，格式 yyyy-MM-dd") String start,
+                @McpToolParam(description = "结束日期，格式 yyyy-MM-dd") String end) {
+            // @McpToolParam.required 默认 true。两项都是模型需要填写的字符串。
+            return ChronoUnit.DAYS.between(LocalDate.parse(start), LocalDate.parse(end));
+        }
+    }
+    ```
+
+    服务启动后，`tools/list` 可以列出 `daysBetween` 及两个必填字符串参数。客户端收到这一条目录记录时，`daysBetween(...)` 的方法体还没有运行。等对应的 `tools/call` 到达，服务端才把 JSON 入参传给 Java 方法。[工具名称与默认值](https://docs.spring.io/spring-ai/docs/2.1.x/api/org/springframework/ai/mcp/annotation/McpTool.html) · [参数默认值](https://docs.spring.io/spring-ai/docs/2.1.x/api/org/springframework/ai/mcp/annotation/McpToolParam.html)
+
+3. **已经写好的 `@Tool` 可以直接沿用**
+
+    如果上一章的 `DateTools` 已经有 `@Tool`，可以选下面这条发布路径。在**服务端**配置类里声明一个 Bean，由 Starter 把它提供的本地回调发布为 MCP 工具。两个示例都叫 `daysBetween`，实际部署选其中一种写法。[服务端发布回调与提供器](https://docs.spring.io/spring-ai/reference/api/mcp/mcp-modern-server-boot-starter-docs.html)
+
+    **默认配置下，MCP Server Starter 会收集当前 Spring IoC 容器中符合条件的 `ToolCallbackProvider` Bean，并将其提供的工具转换为 MCP 工具。自定义的Bean**
+
+    ```java
+    import org.springframework.ai.tool.ToolCallbackProvider;
+    import org.springframework.ai.tool.method.MethodToolCallbackProvider;
+    import org.springframework.context.annotation.Bean;
+
+    @Bean
+    ToolCallbackProvider dateToolsForMcp() {
+        return MethodToolCallbackProvider.builder() // 准备用带 @Tool 的对象构建工具集合。
+                .toolObjects(new DateTools())       // 传入上一章的对象，识别其中的 @Tool 方法。
+                .build();                          // 产出提供器，由服务端发布其工具。
+    }
+    ```
+
+    这里有两个独立的默认开关。`spring.ai.mcp.server.annotation-scanner.enabled=true` 控制 `@McpTool` 等 MCP 注解的扫描。`spring.ai.mcp.server.tool-callback-converter=true` 控制已有 Spring AI 工具回调的转换。若目录里找不到工具，对照自己选的发布方式检查对应开关。[服务端配置与转换规则](https://docs.spring.io/spring-ai/reference/api/mcp/mcp-modern-server-boot-starter-docs.html)
+
+### 接入MCP
+    
+    
+1. 配置
+    宿主引入 `org.springframework.ai:spring-ai-starter-mcp-client`，保留已有的模型 Starter。下面是**宿主应用**的 `application.yml`。这份配置告诉宿主去哪里找工具。[MCP 客户端配置](https://docs.spring.io/spring-ai/reference/api/mcp/mcp-client-boot-starter-docs.html)
+    
+    ```yaml
+    spring:
+      ai:
+        mcp:
+          client:
+            type: SYNC                       # 默认 SYNC，自动配置同步工具提供器。
+            request-timeout: 20s             # 默认 20 秒，针对一次 MCP 请求与响应。
+            streamable-http:
+              connections:
+                calendar:                    # 应用给这条连接取的名字，可自定义。
+                  url: http://127.0.0.1:8081 # 基础地址，和服务端端口一致。
+                  endpoint: /mcp             # 默认 /mcp，和服务端端点一致。
+                  protocol: MODERN           # 每条连接单独配置，省略时默认 LEGACY。
+    ```
+
+2. 调用
+    **连得上服务**之后，还要决定**哪个 `ChatClient` 可以用这些工具**。默认开启的 `spring.ai.mcp.client.toolcallback.enabled=true` 会自动配置工具提供器。显式将它传给 `.defaultTools(...)` 或 `.tools(...)`，相应工具才会出现在该客户端或该次请求里。[将 MCP 工具注册到 ChatClient](https://docs.spring.io/spring-ai/reference/api/tools.html#_consuming_mcp_server_tools)
+    
+    ```java
+    import org.springframework.ai.chat.client.ChatClient;
+    import org.springframework.ai.chat.model.ChatModel;
+    import org.springframework.ai.mcp.SyncMcpToolCallbackProvider;
+    import org.springframework.context.annotation.Bean;
+
+    // 放在宿主的配置类中。chatModel 由已有的模型 Starter 配置。
+    @Bean
+    ChatClient calendarChatClient(ChatModel chatModel, SyncMcpToolCallbackProvider mcpTools) {
+        return ChatClient.builder(chatModel)
+                .defaultTools(mcpTools) // 注册提供器。每次构建请求时再解析本次工具集合。
+                .build();               // 得到可复用的客户端。
+    }
+
+    static String askDate(ChatClient client) {
+        return client.prompt()         // 使用上面这个客户端的默认工具。
+                .user("请用日历工具计算：2024-02-28 到 2024-03-01 相差几天？")
+                .call()                 // 选择同步调用。
+                .content();             // 执行请求并取得最终回答正文。
+    }
+    ```
+
+    | 调用位置 | 得到什么 | 本例里的作用 |
+    |---|---|---|
+    | `mcpTools.getToolCallbacks()` | `ToolCallback[]` | 提供器按已配置连接解析可用工具。目录的读取时间受连接类型与缓存配置影响。 |
+    | `callback.getToolDefinition()` | `ToolDefinition` | `name()`、`description()`、`inputSchema()` 分别给出模型看到的工具名、用途和入参。 |
+    | `.defaultTools(mcpTools)` | 客户端默认工具来源 | 这个 `ChatClient` 发起的请求都可以使用日期工具。 |
+    | `client.prompt().tools(mcpTools)` | 当前请求的工具来源 | 如果希望只在某一轮开放 MCP，在未做上述默认注册的客户端上选这个入口。 |
+
+    在本例的 Modern 连接中，**模型看到 `calendar_daysBetween`，服务端收到 `daysBetween`**。`calendar` 来自宿主配置的连接名，`calendar-service` 是服务端声明的服务名。默认 `client-scope=PER_REQUEST`，宿主按请求获取客户端和对应回调，因此长期复用的 `ChatClient` 应注册提供器，让框架在本次请求中取得回调。[Modern 命名与客户端作用域](https://docs.spring.io/spring-ai/reference/api/mcp/mcp-client-boot-starter-docs.html) · [Modern 回调生命周期](https://docs.spring.io/spring-ai/docs/current/api/org/springframework/ai/mcp/modern/client/SyncModernMcpToolCallback.html)
+
+### 执行与返回 · 一次日期请求到底经过哪些方法
+
+1. 解析
+    以下假设模型第一轮选择工具，宿主采用默认回传方式，第二轮直接给出回答。此时有 **2 次模型调用、1 次 MCP 工具执行**。工具目录发现可能另外产生协议请求。[Spring AI 工具执行循环](https://docs.spring.io/spring-ai/reference/api/tools/chatmodel-tool-calling.html) · [MCP 工具请求和响应](https://modelcontextprotocol.io/specification/2026-07-28/server/tools)
+
+    | 顺序 | 调用链 | 此时的数据 |
+    |---|---|---|
+    | ① 显示可选工具 | `SyncMcpToolCallbackProvider` → `ToolCallback.getToolDefinition()` → 模型请求 | 模型看到 `calendar_daysBetween`，以及两个日期参数。 |
+    | ② 模型请求工具 | `ChatModel` → `ChatResponse.hasToolCalls()` | 模型返回一项结构化调用，携带工具名和 `{"start":"2024-02-28","end":"2024-03-01"}`。普通文本回复会直接结束工具循环。 |
+    | ③ 宿主接受调用 | `ToolCallingAdvisor` → `ToolCallingManager.executeToolCalls(prompt, reply)` | 管理器按模型使用的名称找到回调。若宿主配置了人工确认，此处可以暂停。 |
+    | ④ 跨进程执行 | `SyncModernMcpToolCallback.call(...)` → MCP Client → `tools/call` → `CalendarTools.daysBetween(...)` | 发给服务端的名称为 `daysBetween`，开始和结束日期保持原值。服务端算得 `2`。 |
+    | ⑤ 接回结果 | MCP `CallToolResult` → Spring AI 回调 → `ToolResponseMessage` | 宿主把工具结果配回模型原来发出的那项调用。MCP 的 JSON-RPC 请求 ID 用于配对协议请求与响应，模型的工具调用 ID 用于配对助手消息和工具消息。 |
+    | ⑥ 继续或结束 | `ToolExecutionResult` → `conversationHistory()` → `ChatModel` | 默认把“原问题、工具请求、结果”送回模型，最终可回答“相差 2 天”。如果模型继续请求另一项工具，就再走一轮。 |
+
+    **Java 方法名为什么会对应一个 HTTP 请求？** MCP 在这里使用 JSON-RPC 2.0。HTTP 地址保持为 `/mcp`，请求中的 `method` 选择协议操作，`params.name` 选择具体业务工具。第④步的三个字段如下，协议版本、客户端信息等 Modern 请求元数据由 SDK 填写。[MCP 工具调用消息](https://modelcontextprotocol.io/specification/2026-07-28/server/tools)
+
+    | 请求字段 | 本例的值 |
+    |---|---|
+    | `method` | `tools/call` |
+    | `params.name` | `daysBetween` |
+    | `params.arguments` | `{"start":"2024-02-28","end":"2024-03-01"}` |
+
+    **上一章的审批放在哪里？** 假设宿主需要对这项 MCP 工具做人工确认，可以在宿主设置 `spring.ai.tools.confirmation.tools=calendar_daysBetween`。模型即使已经给出参数，宿主也会在发出本批 `tools/call` 之前暂停。用户批准后才进入第④步。审批决定由宿主收集，远程服务仍按自己的身份与权限规则处理请求。[按工具名配置确认](https://docs.spring.io/spring-ai/reference/api/tools/tool-call-confirmation.html) · [MCP 访问控制](https://docs.spring.io/spring-ai/reference/api/mcp/mcp-security.html)
+
+2. 报文
+    **`tools/call` 是 MCP 定义的 JSON-RPC 方法名，意思是“执行一个已发布的工具”。** 读报文时先看三处。HTTP 的 `POST /mcp` 把消息送到日期服务，正文的 `method` 选“调用工具”这项协议操作，`params.name` 再选具体的业务工具。这里的斜杠属于方法名这个字符串。新增一个 Java 工具只会给目录增加一项，三个方法继续共用 `/mcp`。[JSON-RPC 请求对象](https://www.jsonrpc.org/specification#request_object) · [MCP 工具调用](https://modelcontextprotocol.io/specification/2026-07-28/server/tools#calling-tools)
+
+    1. **请求。** 下面可以直接向第三节启动的本机服务提问“2024 是闰年吗”。`curl` 会补上 HTTP 主机、正文长度等传输信息。实际应用用第七节的 SDK 发起同样的请求。[Modern HTTP 请求头](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http#standard-request-headers) · [请求元数据](https://modelcontextprotocol.io/specification/2026-07-28/basic/index#_meta)
+
+        ```bash
+        curl --request POST 'http://127.0.0.1:8081/mcp' \
+        --header 'Content-Type: application/json' \
+        --header 'Accept: application/json, text/event-stream' \
+        --header 'MCP-Protocol-Version: 2026-07-28' \
+        --header 'Mcp-Method: tools/call' \
+        --header 'Mcp-Name: isLeapYear' \
+        --data-binary @- <<'JSON'
+        {
+        "jsonrpc": "2.0",
+        "id": 17,
+        "method": "tools/call",
+        "params": {
+            "name": "isLeapYear",
+            "arguments": { "year": 2024 },
+            "_meta": {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientInfo": { "name": "calendar-probe", "version": "1.0" },
+            "io.modelcontextprotocol/clientCapabilities": {}
+            }
+        }
+        }
+        JSON
+        ```
+
+        | 读哪个字段 | 在这次请求中起什么作用 |
+        |---|---|
+        | `jsonrpc`、`id` | `"2.0"` 指 JSON-RPC 版本。`17` 由 MCP 客户端选取，服务端在响应中原样带回，便于配对。 |
+        | `method`、`params.name` | `tools/call` 选协议操作，`isLeapYear` 选服务端工具。HTTP 头 `Mcp-Method`、`Mcp-Name` 分别镜像这两个值，便于网关路由，服务端会校验是否一致。 |
+        | `params.arguments` | 只放业务入参，此处的 `year` 绑定到 Java 方法的 `int year`。换工具时按其目录声明填写。 |
+        | `params._meta` | 此协议版每次请求都带协议版本、客户端能力。空对象 `{}` 表示本次没有声明额外能力。`clientInfo` 推荐携带，可省略。 |
+        | `Accept` | 客户端声明既能接普通 JSON，也能接本次请求的 SSE 流。服务端可以选择其中一种返回。 |
+
+        如果只想**列出工具**，仍向同一端点 POST，改用 `method: "tools/list"` 和 `Mcp-Method: tools/list`，移去 `Mcp-Name`、`params.name`、`params.arguments`，保留 `params._meta` 并使用新的请求 ID。响应中的 `result.tools` 给出工具定义。如果目录分了页，用响应的 `nextCursor` 作为下一次请求的 `params.cursor`。[工具目录与分页](https://modelcontextprotocol.io/specification/2026-07-28/server/tools#listing-tools)
+
+    2. **响应。** 下例用一个文本内容块表示工具返回的布尔值。Java 返回的是 `true`，这份 JSON 中 `content[0].text` 承载的是字符串 `"true"`。宿主收到的是工具结果，接下来才由模型组织最后的回答。[工具结果格式](https://modelcontextprotocol.io/specification/2026-07-28/server/tools#calling-tools)
+
+        ```json
+        {
+        "jsonrpc": "2.0",
+        "id": 17,
+        "result": {
+            "resultType": "complete",
+            "content": [{ "type": "text", "text": "true" }],
+            "isError": false
+        }
+        }
+        ```
+
+### MCP网关 - 八个团队接入一个平台 · 工具目录怎么合并，一次调用怎么转发
+
+假设订单团队和物流团队各有一个名为 `queryOrder` 的工具。前者返回订单状态，后者返回配送进度。两个团队独立运行时，各自的名称都有效。开发平台对外提供统一的 `/mcp` 后，调用者要能从目录判断该选哪一个，平台也要能凭名称确定请求交给谁。MCP 要求同一服务内的工具名唯一，聚合时可以用平台分配的标识作前缀。[工具命名与聚合](https://modelcontextprotocol.io/specification/2026-07-28/server/tools#tool-names)
+
+1. **先选部署方式。** 八个团队可以分模块开发，是否需要转发取决于模块在哪里运行。
+
+    | 部署方式 | 平台怎样发布目录 | 选中工具后怎样执行 |
+    |---|---|---|
+    | 八个 Java 模块装进一个 Spring Boot 应用 | 各模块提供带 `@McpTool` 的 Spring Bean，由同一个 MCP Server 扫描，工具名在整个应用内唯一。 | 框架直接调用对应 Bean 的方法。 |
+    | 团队已有独立的 REST / RPC 服务 | 平台定义对外工具名、说明和 Schema，例如用一个 `@McpTool` 方法包装订单查询。 | 平台处理器用现有 HTTP 客户端或 RPC 客户端调订单服务，转换返回值。团队可以沿用原接口。 |
+    | 八个团队各自运行 MCP Server | 平台对宿主作为 MCP Server，对团队作为 MCP Client。它分别读取下游目录，再按调用者权限组成对外目录。 | 平台根据工具别名选中一个下游，使用它的服务端原名发出 `tools/call`。 |
+
+2. **给重复的名字一个明确去向。** 下表是一份平台路由表示例。平台别名和下游原名分开保存，工具说明也要沿用实际业务含义。宿主连接平台时，Spring AI 还可能加上自己的连接名前缀，例如模型看到 `platform_order_queryOrder`，平台收到 `order_queryOrder`，订单团队最终收到 `queryOrder`。[Spring AI 客户端工具命名](https://docs.spring.io/spring-ai/reference/api/mcp/mcp-client-boot-starter-docs.html)
+
+    | 平台发布名 | 目标团队 | 下游原名 | 对外说明 |
+    |---|---|---|---|
+    | `user_getUser` | 用户 | `getUser` | 读取用户资料 |
+    | `order_queryOrder` | 订单 | `queryOrder` | 查询订单状态 |
+    | `product_getProduct` | 商品 | `getProduct` | 读取商品详情 |
+    | `inventory_getStock` | 库存 | `getStock` | 查询可用库存 |
+    | `logistics_queryOrder` | 物流 | `queryOrder` | 查询配送进度 |
+    | `finance_refund` | 财务 | `refund` | 发起退款 |
+    | `support_createTicket` | 客服 | `createTicket` | 创建工单 |
+    | `ops_queryMetrics` | 运维 | `queryMetrics` | 查询运行指标 |
+
+3. **把目录访问和单次执行分别走一遍。** 假设订单与物流都接受 `{"orderId":1001}`。宿主先读到两项工具的不同说明，问“这个订单付款了吗”时可以选订单，问“包裹到哪里了”时可以选物流。一轮目录查询可以汇总八个团队，一次具体调用只需到选中的团队。
+
+    ```mermaid
+    flowchart TD
+        H["宿主访问平台 /mcp"] --> S{"JSON-RPC 方法"}
+        S -->|"tools/list"| L["平台合并当前用户可见的工具定义"]
+        L --> D["返回工具别名、用途和参数 Schema"]
+        S -->|"tools/call"| R{"按平台别名查路由并校验权限"}
+        R -->|"order_queryOrder"| O["订单服务执行 queryOrder"]
+        R -->|"logistics_queryOrder"| G["物流服务执行 queryOrder"]
+        O --> Z["平台将工具结果回给宿主"]
+        G --> Z
+    ```
+
+    | 一次订单查询的两段通信 | HTTP 端点 | `method` | `params.name` | `params.arguments` |
+    |---|---|---|---|---|
+    | 宿主 → 平台 | 平台的 `/mcp` | `tools/call` | `order_queryOrder` | `{"orderId":1001}` |
+    | 平台 → 订单团队 | 订单服务的 `/mcp` | `tools/call` | `queryOrder` | `{"orderId":1001}` |
+
+    平台用下游客户端的 `tool("queryOrder").arguments(Map.of("orderId", 1001)).call()` 发出第二个请求。SDK 按下游工具名组装新的正文和 `Mcp-Name` 请求头。下游响应先回到平台，平台再用**上游请求的 ID** 回答宿主。普通 HTTP 反向代理可以负责网络转发，**合并目录、分配别名和还原工具名**需要由理解 MCP 工具的组件承担。[Modern HTTP 路由字段](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http#standard-request-headers)
+
+4. **Spring AI 2.1.0 的实现位置。** 要让多个团队独立部署、按人授权，可以在 Modern 同步服务端提供一个 `McpSyncToolRepository` Bean。两个方法分别对应目录和调用入口。下游客户端与路由表由平台配置。[Spring AI 自定义工具仓库](https://docs.spring.io/spring-ai/reference/api/mcp/mcp-modern-server-boot-starter-docs.html#_custom_repositories)
+
+    | 调用位置 | 平台负责什么 |
+    |---|---|
+    | `list(ctx, cursor)` | 根据当前身份选择可见工具，以对外别名返回定义、说明和 Schema。如果分页，先限定可见范围，再取本页。 |
+    | `find(ctx, name)` | 按对外别名查找并再次校验权限，返回绑定了处理器的 `McpSyncTool`。客户端即使直接提交工具名，也经过本次检查。 |
+    | 工具处理器 → 下游客户端 | 为当前调用者解析目标服务和所需凭据，按下游原名执行，传回工具内容或错误。接收上游 OAuth 令牌的平台，访问下游时使用对下游有效的凭据。[MCP 授权与令牌受众](https://modelcontextprotocol.io/docs/2026-07-28/tutorials/security/security_best_practices#token-passthrough) |
+
+    这里有个容易误用的 Spring 开关。`spring.ai.mcp.server.expose-mcp-client-tools=true` 会在**服务端启动时**取得回调。当 Modern 下游按用户身份提供不同工具时，这个时间点还没有当前请求的用户。对这种聚合平台，应在**实际请求中**确定可见目录和下游调用身份。上一节的 `CalendarProbe` 也可以连接平台做两步验证：先列出 `order_queryOrder` 和 `logistics_queryOrder`，再对同一订单分别调用，核对返回的是订单状态还是配送进度。[Spring AI 对 Modern 工具转发的说明](https://docs.spring.io/spring-ai/reference/api/mcp/mcp-client-boot-starter-docs.html#_client_scope_and_identity)
+
+
+    对，**MCP 聚合平台完全可以采用配置驱动的方式，而不是每接入一个 MCP Server 就重新开发一套 Java 接口。**
+
+你真正需要维护的是一份 **MCP Server 注册列表**，而不是提前写好的工具列表。
+
+平台根据这个列表自动完成连接、工具发现、目录合并和调用转发。以后第九个团队接入，只需要新增一条服务配置，原则上不需要修改网关的业务代码。
+
+这才是 MCP 标准化带来的工程价值。
+
+#### 最简单的聚合：配置文件驱动
+
+1. 配置
+    假设八个团队已经分别部署了 MCP Server。
+    
+    在 Spring AI 中，直接配置多个连接即可：
+    
+    ```yaml
+    spring:
+      ai:
+        mcp:
+          client:
+            type: SYNC
+            streamable-http:
+              connections:
+                user:
+                  url: http://user-service:8080
+                  endpoint: /mcp
+                  protocol: MODERN
+                order:
+                  url: http://order-service:8080
+                  endpoint: /mcp
+                  protocol: MODERN
+                logistics:
+                  url: http://logistics-service:8080
+                  endpoint: /mcp
+                  protocol: MODERN
+                # 其他五个团队采用相同配置
+    ```
+
+
+2. 获取工具信息
+    通过统一的 Provider 获取所有工具：
+
+    ```java
+    @Autowired
+    private SyncMcpToolCallbackProvider provider;
+
+    ToolCallback[] tools = provider.getToolCallbacks();
+    ```
+
+    Spring AI 已经实现了多 MCP Server 连接管理和工具集合聚合。
+
+
+
+    ```mermaid
+    flowchart TD
+        A["MCP Server 配置列表"] --> B["Spring AI 自动配置"]
+
+        B --> C1["用户 MCP Client"]
+        B --> C2["订单 MCP Client"]
+        B --> C3["物流 MCP Client"]
+        B --> C4["其他 MCP Client"]
+
+        C1 & C2 & C3 & C4 --> P["SyncMcpToolCallbackProvider"]
+        P --> T["ToolCallback[]"]
+
+        T --> H["ChatClient"]
+        T --> G["MCP Gateway 工具发布层"]
+    ```
+
+    如果只是供当前 AI 应用使用，到 `ChatClient` 这一步就结束了。如果要对外提供统一的 MCP 源，再增加服务端发布层。
+    
+    Spring AI 提供了自动重新发布客户端工具的配置：
+    
+    ```yaml
+    spring:
+      ai:
+        mcp:
+          server:
+            expose-mcp-client-tools: true
+    ```
+    
+    但这个开关在启动阶段获取回调，官方明确警告不要直接用于 Modern MCP 的多用户工具转发场景，否则可能造成调用身份和权限混淆。
+
+
+
+
+
+#### 更简单的方案：直接使用开源聚合网关
+
+
+1. 介绍
+    甚至不需要自己写 Java。    例如 [Supergateway](https://github.com/supercorp-ai/supergateway?utm_source=chatgpt.com) 已经支持通过一份 JSON 配置文件，将多个 MCP Server 聚合到同一个 URL。
+
+2. `servers.json`：
+
+    ```yaml
+    {
+        "port": 8000,
+        "outputTransport": "streamableHttp",
+        "mcpServers": {
+            "platform": {
+                "mcpServers": {
+                    "order": {
+                        "url": "http://order-service:8080/mcp",
+                        "type": "http",
+                        "toolPrefix": "order_"
+                    },
+                    "logistics": {
+                        "url": "http://logistics-service:8080/mcp",
+                        "type": "http",
+                        "toolPrefix": "logistics_"
+                    }
+                }
+            }
+        }
+    }
+    ```
+
+2. 启动：
+
+    ```bash
+    npx -y supergateway --config servers.json
+    ```
+
+    对外暴露的统一入口就是：`http://localhost:8000/platform/mcp`。
+
+    工具发现、目录合并、工具名前缀处理和请求转发，都由网关完成。
+
+
+
+#### 企业级动态聚合：将配置列表迁移到数据库
+
+1. 需求
+    配置文件存在一个问题：新增 MCP Server 后，通常需要重新加载配置或重启相关服务。
+
+    如果希望实现动态接入，可以建立一个 `mcp_server` 注册表。
+
+    | id | name      | endpoint                    | enabled |
+    | -- | --------- | --------------------------- | ------- |
+    | 1  | user      | `http://user:8080/mcp`      | true    |
+    | 2  | order     | `http://order:8080/mcp`     | true    |
+    | 3  | product   | `http://product:8080/mcp`   | true    |
+    | 4  | inventory | `http://inventory:8080/mcp` | true    |
+    | 5  | logistics | `http://logistics:8080/mcp` | true    |
+    | 6  | finance   | `http://finance:8080/mcp`   | true    |
+    | 7  | support   | `http://support:8080/mcp`   | true    |
+    | 8  | ops       | `http://ops:8080/mcp`       | true    |
+
+2. 网关维护两个集合：
+
+    ```java
+    // MCP Server 客户端注册表
+    Map<String, McpSyncClient> clients;
+
+    // 工具路由注册表
+    Map<String, ToolRoute> toolRoutes;
+    ```
+
+3. 后台新增一个 MCP 地址后，自动触发以下流程：
+    ```mermaid
+    flowchart TD
+        A["后台添加 MCP Server 地址"] --> B["写入注册表"]
+        B --> C["动态构建 MCP Client"]
+        C --> D["tools/list"]
+        D --> E["获取全部工具定义"]
+        E --> F["添加服务名前缀"]
+        F --> G["更新工具路由表"]
+        G --> H["刷新对外工具目录"]
+    ```
+
+    这套逻辑只需要开发一次。
+
+    之后无论接入 8 个团队还是 80 个团队，都使用相同的流程。团队新增工具时，只需要重新发现该服务的工具目录，而不需要修改网关代码。
+
+4. 主流 MCP 聚合方案
+
+    | 方案                                                                                  | 实现方式                      | 适用场景           |
+    | ----------------------------------------------------------------------------------- | ------------------------- | -------------- |
+    | Spring AI Provider                                                                  | 配置多个连接，自动获取工具集合           | AI 应用内部聚合      |
+    | Supergateway                                                                        | JSON 配置文件聚合多个 MCP Server  | 轻量级统一入口        |
+    | [IBM ContextForge](https://github.com/IBM/mcp-context-forge?utm_source=chatgpt.com) | 管理后台、注册 API、虚拟 MCP Server | 企业级动态聚合        |
+    | [Higress](https://higress.cn/?utm_source=chatgpt.com) + Nacos                       | 网关与服务注册中心结合               | 微服务体系下的集中接入与治理 |
+    | Spring AI 自研网关                                                                      | 动态客户端注册表、自定义工具仓库          | 需要深度定制的平台      |
+
+    其中 IBM ContextForge 已经支持通过 API 注册新的 MCP Server，再将不同服务提供的工具组成虚拟 MCP Server。Higress 则支持通过 Nacos 等注册中心管理服务来源。
+
+#### 最终的企业级架构
+
+1. 架构概览
+    ```mermaid
+    flowchart TD
+        subgraph CONTROL["控制面"]
+            UI["MCP 管理后台"] --> REG["MCP Server 注册中心"]
+            REG --> DISC["自动工具发现"]
+            DISC --> DB["工具目录与路由表"]
+        end
+
+        subgraph DATA["数据面"]
+            API["统一 /mcp 入口"]
+            API --> ROUTER["MCP 工具路由器"]
+            ROUTER --> CLIENT["MCP Client 注册表"]
+        end
+
+        DB -.提供路由.-> ROUTER
+        REG -.管理客户端.-> CLIENT
+
+        CLIENT --> S1["团队 A"]
+        CLIENT --> S2["团队 B"]
+        CLIENT --> S3["团队 C"]
+        CLIENT --> SN["团队 N"]
+
+        style CONTROL fill:#3b82f610,stroke:#3b82f6
+        style DATA fill:#0d948810,stroke:#0d9488
+    ```
+**持续开发的是各团队的业务工具，持续变化的是平台的服务注册数据，而不是聚合网关的代码。**
+
+这也是为什么我认为 MCP 更适合与服务注册中心、API Gateway 一起理解。我们需要开发的是通用的发现、注册和转发机制，而不是为每个 MCP Server 单独编写适配器。
+
+### 工具数量膨胀（Tool Explosion）
+
+1. 提出问题：那我如果接了几十个MCP，会不会上下文不够用？
+    **会，而且这正是大型 MCP 聚合平台必须解决的核心问题之一：工具数量膨胀（Tool Explosion）。**
+
+    不过，真正占用模型上下文的不是 MCP Server 的数量，而是**实际提供给模型的工具定义，以及工具执行后返回的结果**。
+
+    假设你接入了 30 个 MCP Server，每个 Server 提供 20 个工具，总计 600 个工具。
+
+    每个工具都需要向模型提供名称、功能描述、参数 JSON Schema。如果全部注册到 `ChatClient` 并发送给模型，即使用户只是问了一句“你好”，这些工具定义也可能占用大量输入 Token。
+
+2.  工具会消耗多少上下文？
+
+    假设平均每个工具的定义占用 200 Token：
+
+    | MCP Server 数量 | 工具数量  | 工具定义 Token |
+    | ------------- | ----- | ---------- |
+    | 1             | 20    | 4,000      |
+    | 5             | 100   | 20,000     |
+    | 10            | 200   | 40,000     |
+    | 30            | 600   | 120,000    |
+    | 50            | 1,000 | 200,000    |
+
+    这还没有计算 System Prompt、历史消息、RAG 检索内容、工具执行结果以及模型输出。
+
+    200 Token 是用于估算的假设值，实际消耗取决于工具描述、Schema 复杂度和模型的分词方式。
+
+    即使模型的上下文窗口足够大，也会面临输入成本增加、响应延迟增大、工具选择准确率下降等问题。
+
+    Anthropic 曾公开过一个实际案例：连接 5 个 MCP Server、共 58 个工具，工具定义就消耗了约 55,000 Token。因此，这个问题并不只是理论上的担忧。
+
+    [anthropic.com](https://www.google.com/s2/favicons?domain=https://www.anthropic.com\&sz=32)
+
+    **因此，工具膨胀有四类影响：上下文不足、输入费用增加、推理延迟增加，以及功能相近时的工具误选和参数填写错误。模型支持长上下文也不代表应该全量加载。提示缓存能够降低部分重复输入的费用或处理开销，但不会凭空扩大模型的上下文窗口。**
+
+3. Spring AI 已经提供了成熟组件
+
+    Spring AI 2.1.0 提供了：`ToolSearchToolCallingAdvisor`它继承 `ToolCallingAdvisor`，在原有工具调用循环中加入动态工具发现能力。
+
+    ```mermaid
+    flowchart TD
+        A["多个 MCP Server"] --> B["ToolCallbackProvider"]
+        B --> C["完整 ToolCallback 集合"]
+        C --> D["ToolIndex 工具索引"]
+
+        U["用户请求"] --> M["大模型"]
+        T["toolSearchTool 搜索工具"] --> M
+
+        M -->|"请求搜索相关工具"| D
+        D -->|"返回候选工具"| E["动态注入 ToolDefinition"]
+        E --> M
+
+        M -->|"调用具体工具"| F["ToolCallingManager"]
+        F --> G["MCP Client"]
+        G --> H["目标 MCP Server"]
+        H -->|"工具结果"| M
+        M --> Z["最终回答"]
+
+        style D fill:#0d948810,stroke:#0d9488
+        style E fill:#3b82f610,stroke:#3b82f6
+    ```
+
+    模型第一次请求时只需要看到一个工具：`toolSearchTool`。
+
+    例如用户问“帮我查询订单物流”，模型先搜索与订单、物流相关的能力，框架再将命中的业务工具加入下一次模型请求。
+
+4. 工具检索组件
+
+    | 组件                             | 类型          | 作用            |
+    | ------------------------------ | ----------- | ------------- |
+    | `ToolSearchToolCallingAdvisor` | Advisor 实现类 | 编排动态工具发现与调用循环 |
+    | `ToolIndex`                    | 接口          | 统一工具索引与检索规范   |
+    | `RegexToolIndex`               | 实现类         | 正则匹配          |
+    | `LuceneToolIndex`              | 实现类         | 全文关键词检索       |
+    | `VectorToolIndex`              | 实现类         | 向量语义检索        |
+    | `DecisionToolIndex`            | 实现类         | 利用决策模型判断工具相关性 |
+
+    和之前学过的 RAG 组件非常相似，甚至可以复用 `VectorStore` 完成工具描述的向量化检索。
+
+
+
+5. 最简单的接入方式
+
+    引入依赖：
+
+    ```xml
+    <dependency>
+        <groupId>org.springframework.ai</groupId>
+        <artifactId>spring-ai-starter-tool-search-advisor</artifactId>
+    </dependency>
+    ```
+
+    配置：
+
+    ```yml
+    spring:
+      ai:
+        chat:
+          client:
+            tool-search-advisor:
+              enabled: true
+              tool-index-type: lucene
+              max-results: 5
+              reference-tool-name-accumulation: false
+    ```
+
+    | 配置                                 | 默认值     | 作用             |
+    | ---------------------------------- | ------- | -------------- |
+    | `enabled`                          | `false` | 启用工具检索 Advisor |
+    | `tool-index-type`                  | `regex` | 选择工具检索策略       |
+    | `max-results`                      | `null`  | 单次工具搜索最多返回多少项  |
+    | `reference-tool-name-accumulation` | `true`  | 是否累积之前发现的工具    |
+
+    使用 Spring Boot 自动配置的 `ChatClient.Builder`，框架可以替换默认工具调用 Advisor。每次请求还需要提供会话标识，用于工具索引的会话隔离。
+
+    这里选择 Lucene 和每次返回 5 项只是示例配置，不是框架默认值，也不代表整个任务最多只能调用 5 个工具。
+
+#### MCP检索原理
+
+1. **目录发现与工具检索是两层不同的机制。**
+
+    | 层次 | 谁发起、谁处理 | 是否需要业务 MCP Server 额外实现检索 | 怎样减少遗漏 |
+    |---|---|---|---|
+    | MCP 目录发现 | Client 通过 `tools/list` 获取 Server 目录 | 不需要；遵循协议即可 | 逐页读取 `nextCursor`，刷新新增/删除的工具，记录不可用连接，按身份获取目录。 |
+    | Tool Search | 宿主中的模型发起搜索，`ToolIndex` 检索已授权候选库 | 不需要；索引全部在宿主侧 | 提高召回、允许重复搜索、按业务规则补齐必选工具。 |
+
+2. 图解
+    ```mermaid
+    flowchart TD
+        S[多个 MCP Server] -->|tools/list · 所有分页| P[Provider · 当前身份可见的工具]
+        P --> I[ToolIndex · 完整候选索引]
+        U[用户需求] --> M[主模型 · 初始仅有 toolSearchTool]
+        M -->|生成检索 query| I
+        I -->|返回候选工具名| A[Advisor · 取回完整回调定义]
+        A --> M
+        M -->|业务工具名与参数| T[ToolCallingManager]
+        T -->|tools/call| S
+        S -->|工具执行结果| M
+    ```
+
+    第一层追求目录完整性，第二层追求相关工具召回率。全量目录并不等于全量工具定义要进入主模型。Modern MCP 的 Provider 在解析工具时会读取全部分页；默认 `PER_REQUEST` 客户端作用域，服务端默认 `ttlMs=0`、`cacheScope=private`，所以默认按请求重新列出工具。若服务端允许缓存，可通过 TTL 和 `listen: true` 的变更监听使目录重新获取；监听默认关闭。注意客户端默认不可达冷却时间为 `30s`，不可达服务的工具可能被暂时排除，其他连接仍可使用，因此需要区分目录缺失与确实不存在工具。MCP 目录缓存失效不等同于 ToolIndex 已经刷新：检索索引还要随本次候选集合变更而更新。[Modern 客户端目录、身份及通知](https://docs.spring.io/spring-ai/reference/api/mcp/mcp-client-boot-starter-docs.html)
+
+#### 解决方案
+
+
+1. 主流解决方案 · 在什么位置缩减工具集合？
+
+    核心思想不是限制 MCP Server 的接入数量，而是限制每次模型请求实际看到的工具。根据筛选发生的位置，可以分为以下方案。
+
+    | 方案 | 怎么实现 | 适用场景 | 局限 |
+    |---|---|---|---|
+    | 静态分组 / 虚拟 MCP Server | 按订单、财务、客服等领域划分工具；每个 Agent 只接入需要的工具组。 | 职责明确的专用 Agent | 跨领域任务可能缺少工具。 |
+    | 请求前检索 / 路由 | 宿主先根据用户问题、身份与任务类型筛选候选，再通过 `.tools(...)` 注册。可用规则、关键词、向量检索或分类模型。 | 对延迟敏感、领域相对清晰的任务 | 只根据初始问题选工具，可能遗漏后续步骤需要的能力。 |
+    | 渐进式工具发现（Progressive Tool Disclosure） | 首轮只暴露搜索工具；模型主动搜索能力，宿主再加载命中的真实工具定义。 | 通用 Agent、跨领域任务、大规模 MCP 工具库 | 搜索通常增加一轮模型调用；搜索不准会影响后续执行。 |
+    | 混合方案 | 权限及领域先过滤，缩小候选库；在候选库中再按需搜索工具。 | 多租户、跨部门的企业平台 | 需要维护目录、权限、索引和执行状态。 |
+
+    1. **方案 A：请求前筛选（最容易自行实现）。** 假设业务已根据可信的用户身份和当前任务，生成 `allowedNames`。应用从 Provider 取得本次可用回调，筛选后只注册命中的工具。下面的 `ChatClient` 必须没有全量业务工具的默认注册，否则 `.tools(...)` 追加时不能达到缩小集合的目的。
+
+        ```java
+        import java.util.Arrays;
+        import java.util.List;
+        import java.util.Set;
+        import org.springframework.ai.chat.client.ChatClient;
+        import org.springframework.ai.mcp.SyncMcpToolCallbackProvider;
+        import org.springframework.ai.tool.ToolCallback;
+
+        static String askWithSelectedTools(
+                ChatClient client, SyncMcpToolCallbackProvider provider,
+                String question, Set<String> allowedNames) {
+
+            List<ToolCallback> selected = Arrays.stream(provider.getToolCallbacks())
+                    .filter(tool -> allowedNames.contains(tool.getToolDefinition().name()))
+                    .toList(); // allowedNames 使用宿主实际注册的名称，可能含 MCP 连接前缀。
+
+            return client.prompt()
+                    .user(question)
+                    .tools(selected) // 只暴露筛选后的工具，而不是全部 Provider。
+                    .call()
+                    .content();
+        }
+        ```
+
+        `allowedNames` 可以来自 Agent 工具白名单，也可以是“用户有权使用的工具集合 ∩ 本次问题检索命中的集合”。应在有效请求身份下解析 Modern MCP 的 Provider，不要把带用户身份的回调长期缓存后交给其他用户。这里没有强制引入 AI 检索：可以先用业务规则完成最简单的版本。
+
+    2. **方案 B：模型主动搜索工具（Spring AI 已有实现）。** 这种模式一般称 Tool Search 或工具检索，也常被类比为 Tool RAG。不同之处在于，普通 RAG 检索出的是参考文档，而 Tool Search 检索出的是工具引用；宿主还需要把引用对应的完整工具定义加入下一次模型请求，并保留可执行的 `ToolCallback`。
+
+3. **整体架构 · `ToolSearchToolCallingAdvisor` 怎样修改原来的工具调用循环？**
+
+    Spring AI 的 `ToolSearchToolCallingAdvisor` 自 **2.0.0** 提供，继承 `ToolCallingAdvisor`。它不是另加一个普通 RAG 拦截器，而是替换默认工具调用 Advisor，复用原有的执行循环，在循环初始化和每次模型请求之前增加工具检索与定义注入。[Advisor API](https://docs.spring.io/spring-ai/docs/2.1.x/api/org/springframework/ai/chat/client/advisor/toolsearch/ToolSearchToolCallingAdvisor.html) · [2.1.0 实现源码](https://github.com/spring-projects/spring-ai/blob/v2.1.0/advisors/spring-ai-tool-search-advisor/src/main/java/org/springframework/ai/chat/client/advisor/toolsearch/ToolSearchToolCallingAdvisor.java)
+
+    ```mermaid
+    flowchart TD
+        subgraph SOURCE["① 工具接入与候选集合"]
+            MCP["多个 MCP Server / MCP Gateway"] -->|"tools/list"| P["SyncMcpToolCallbackProvider"]
+            LOCAL["本地 @Tool / 自定义 ToolCallback"] --> C["本次可用 ToolCallback 集合"]
+            P --> C
+            C --> ACL["应用侧权限、领域过滤（可选领域过滤）"]
+        end
+
+        subgraph INIT["② 初始化 · ToolSearchToolCallingAdvisor"]
+            ACL --> I["doInitializeLoop() / initializeSession()"]
+            I --> DEF["ToolCallingManager.resolveToolDefinitions()"]
+            DEF --> REF["ToolReference · 名称 + 摘要"]
+            REF --> IDX["ToolIndex.indexTools(sessionId, references)"]
+            I --> MAP["请求内缓存：工具名 → ToolCallback"]
+            I --> SUF["补充 System Message 搜索说明"]
+        end
+
+        subgraph LOOP["③ Tool Calling Loop · 按需暴露"]
+            BEFORE["doBeforeCall() / prepareIteration()"] --> OPT["重建 ToolCallingChatOptions.toolCallbacks"]
+            OPT --> MODEL["ChatModel.call()"]
+            MODEL --> CHECK{"模型有工具调用？"}
+            CHECK -->|否| END["返回最终回复"]
+            CHECK -->|是| MAN["ToolCallingManager.executeToolCalls()"]
+            MAN --> CHOOSE{"按工具名称匹配回调"}
+            CHOOSE -->|toolSearchTool| SEARCH["ToolSearchTool.toolSearchTool()"]
+            SEARCH -->|"ToolSearchRequest"| Q["ToolIndex.search()"]
+            Q -->|"ToolSearchResponse"| NAMES["匹配工具名称列表"]
+            CHOOSE -->|业务工具| CALL["ToolCallback.call()"]
+            CALL --> REM["MCP Client.tools/call 或本地执行"]
+            NAMES --> MSG["ToolResponseMessage / conversationHistory"]
+            REM --> MSG
+            MSG --> BEFORE
+        end
+        SUF --> BEFORE
+        IDX -.-> Q
+        MAP -. "按搜索结果取回真实回调" .-> BEFORE
+
+        style SOURCE fill:#3b82f610,stroke:#3b82f6
+        style INIT fill:#0d948810,stroke:#0d9488
+        style LOOP fill:#f59e0b10,stroke:#d97706
+    ```
+
+    上图展示默认回传模型的路径；人工确认、`returnDirect`、调用次数限制等仍属于原工具执行循环的控制逻辑。同步代码对应 `doInitializeLoop()` 与 `doBeforeCall()`；流式路径对应 `doInitializeLoopStream()` 与 `doBeforeStream()`。
+
+    | 阶段 | 模型本次可见的工具 | 应用执行什么 |
+    |---|---|---|
+    | 第一次模型请求 | `toolSearchTool` | 模型提出搜索请求，例如搜索“查询订单状态、配送进度”。 |
+    | 第一次工具执行 | 搜索工具 | `ToolIndex.search(...)` 返回候选工具引用，如 `platform_order_queryOrder`、`platform_logistics_queryOrder`。不执行订单查询，不调用业务 MCP 的 `tools/call`。 |
+    | 第二次模型请求 | 搜索工具 + 命中的真实工具定义 | 模型读取两个工具各自的 JSON Schema，生成 `orderId: 1001`。 |
+    | 第二次工具执行 | 被选中的业务工具 | 对应 MCP 回调向平台发出真正的 `tools/call`。假设模型同批请求订单和物流，则有两次业务工具执行。 |
+    | 第三次模型请求 | 搜索工具 + 已发现工具（依策略及当前消息而定） | 模型结合返回的订单状态和配送进度组织回答。 |
+
+    这里通常是 **3 次模型调用、1 次本地搜索、2 次业务 MCP 工具调用**。对比全量加载工具的理想路径，增加了一次模型调用，换取较小的工具上下文。模型也可能分多次搜索或调用，也可能直接回答，无固定次数保证。
+
+    注意：索引初始化可能需要先取得全部候选工具的定义，仍可能访问多个 MCP Server 的 `tools/list`。Tool Search 优化的是**发送给聊天模型的工具定义集合**，并不自动消除全量工具发现、索引构建和网络连接成本。[动态发现指南](https://docs.spring.io/spring-ai/reference/guides/dynamic-tool-search.html)
+
+4. **核心组件与接口 · 索引的是什么，检索的是什么？**
+
+    | 组件 | Java 类型 | 主要作用 |
+    |---|---|---|
+    | `ToolSearchToolCallingAdvisor` | `ToolCallingAdvisor` 的子类 | 在工具循环中维护索引并控制每次发送给模型的工具集合。 |
+    | `ToolSearchTool` | 内置工具类 | 通过 `toolSearchTool(query, maxResults, categoryFilter, toolContext)` 执行工具检索，返回匹配工具的名称列表。由 Advisor 封装为回调，无需自行写 `@Tool`。 |
+    | `ToolIndex` | 接口 | 定义索引构建、搜索与清理的统一规范。 |
+    | `ToolReference` | 工具引用数据对象 | 搜索索引的基本单位；默认 Advisor 将工具名和 Description 转成名称及摘要。 |
+    | `ToolSearchRequest` | 搜索请求数据对象 | 描述搜索词、会话范围、结果数量及相关过滤条件。 |
+    | `ToolSearchResponse` | 搜索响应数据对象 | 封装匹配的工具引用等搜索结果。 |
+    | `ToolIndexEvictionStrategy` | 索引淘汰策略接口 | 控制何时清理不再使用的会话索引。 |
+
+    `ToolIndex` 的接口如下（省略注解和默认实现的具体代码）：
+
+    ```java
+    public interface ToolIndex {
+        void indexTool(String sessionId, ToolReference reference);
+        default void indexTools(String sessionId, List<ToolReference> references) {
+            references.forEach(ref -> indexTool(sessionId, ref));
+        }
+        ToolSearchResponse search(ToolSearchRequest request);
+        void clearIndex(String sessionId);
+    }
+    ```
+
+    批量建索引可以由实现类重写 `indexTools(...)`，例如将多条工具说明批量送去做 Embedding。工具的完整 JSON Schema 和执行逻辑依然保留在原有回调中。**向量库用于找工具，不存储可执行的 Java 方法或 MCP Client 实例。** [ToolIndex API](https://docs.spring.io/spring-ai/docs/2.1.x/api/org/springframework/ai/tool/toolsearch/ToolIndex.html)
+
+    ```mermaid
+    classDiagram
+        class ToolCallingAdvisor
+        class ToolSearchToolCallingAdvisor {
+            +builder()
+            +evictSession(sessionId)
+        }
+        class ToolSearchTool {
+            +toolSearchTool(query, maxResults, categoryFilter, toolContext)
+        }
+        class ToolIndex {
+            <<interface>>
+            +indexTool(sessionId, reference)
+            +indexTools(sessionId, references)
+            +search(request) ToolSearchResponse
+            +clearIndex(sessionId)
+        }
+        class RegexToolIndex
+        class LuceneToolIndex
+        class VectorToolIndex
+        class DecisionToolIndex
+        class ToolIndexEvictionStrategy {
+            <<interface>>
+        }
+        ToolCallingAdvisor <|-- ToolSearchToolCallingAdvisor
+        ToolSearchToolCallingAdvisor --> ToolSearchTool
+        ToolSearchToolCallingAdvisor --> ToolIndex
+        ToolSearchToolCallingAdvisor --> ToolIndexEvictionStrategy
+        ToolSearchTool --> ToolIndex
+        ToolIndex <|.. RegexToolIndex
+        ToolIndex <|.. LuceneToolIndex
+        ToolIndex <|.. VectorToolIndex
+        ToolIndex <|.. DecisionToolIndex
+    ```
+
+4. 如何选择索引 · 与 RAG 的检索策略有什么联系？
+
+    Spring AI 2.1.0 提供以下四种 `ToolIndex` 实现。[检索策略官方说明](https://docs.spring.io/spring-ai/reference/api/tools/tool-search-tool.html#_search_strategies)
+
+    | 实现类 | 配置值 | 原理与额外依赖 | 适用情况 |
+    |---|---|---|---|
+    | `RegexToolIndex` | `regex`（默认） | 依据正则表达式匹配工具名称；无需 Embedding。 | 工具命名规范，适合按前缀或关键词筛选。 |
+    | `LuceneToolIndex` | `lucene` | Apache Lucene 全文检索；Starter 已包含 Lucene。 | 关键词明确、工具名称和描述具有区分度；无需模型参与搜索。 |
+    | `VectorToolIndex` | `vector` | 通过 `VectorStore` 对工具名称及摘要进行语义索引，再进行相似度召回。 | 用户描述与工具名称差异较大，例如“这个包裹还要多久到”。 |
+    | `DecisionToolIndex` | `decision` | 由 `DecisionModel` 判断候选工具是否适用，并给出相关性结果。 | 候选较少或经过粗筛，希望识别无适用工具的场景。 |
+
+    `DecisionToolIndex` 在搜索时需要让决策模型看到本会话的候选信息；若直接输入数百个工具的说明，可能把上下文压力转移到决策模型。因此，更合理的工程方案通常是先用关键词或向量检索得到小候选集，再做决策筛选。混合检索、重排和业务权限过滤可以自行实现 `ToolIndex`，不要误认为配置 `decision` 或 `vector` 就会自动开启混合检索。
+
+    对于中文工具描述，应当实际验证 Lucene 分析器的分词效果，以及查询语言与工具描述的匹配情况。索引策略选择以召回效果、延迟和成本为准，而不是单纯追求复杂度。
+
+    - 2.1.0 的方案究竟是不是“先压缩需求，再让模型读全量目录”？
+
+        不是固定这样执行。`ToolSearchToolCallingAdvisor` 负责渐进式暴露；`ToolIndex` 是可替换的检索策略，两者属于不同层次。首次模型请求提供用户问题和搜索工具；主模型自己产生搜索 query（不是必须先做一轮独立需求摘要），框架执行索引搜索，下一次请求再注入命中的完整工具定义。只有选用 `DecisionToolIndex` 时，检索阶段才需要把候选工具信息交给另一个决策模型（逻辑角色不同，也可以使用同一底层模型服务）。
+
+        ```mermaid
+        flowchart TD
+            Q[主模型生成工具检索 query] --> K{ToolIndex 实现}
+            K -->|regex · 默认| R[正则匹配工具名]
+            K -->|lucene| L[关键词检索]
+            K -->|vector| V[查询 Embedding 与向量相似度]
+            K -->|decision| D[DecisionModel 分析候选工具]
+            R & L & V & D --> T[候选 ToolReference]
+            T --> A[Advisor 查回 ToolCallback]
+            A --> M[下一轮模型请求 · 完整 Schema]
+        ```
+
+        例如有 600 项能力，用户问“订单未发货的话，算一下能退多少钱”。主模型可以先搜索订单状态；查到未发货后，再搜索退款计算，不需要知道所有工具名。`DecisionToolIndex` 每次搜索仍需将会话候选工具提交给决策模型，因此数百工具时宜先用 Lucene/向量等缩小范围，再用决策模型精筛。`600 → 30 → 5` 是自定义两阶段检索示例，不是 Spring AI 默认 pipeline。默认索引为 Regex，整个 Tool Search 功能默认关闭。[Spring AI Tool Search 参考](https://docs.spring.io/spring-ai/reference/api/tools/tool-search-tool.html)
+
+#### 部署
+
+1.  Spring Boot 最简实现 · 在原来的 MCP 宿主上开启 Tool Search
+
+    ```xml
+    <dependency>
+        <groupId>org.springframework.ai</groupId>
+        <artifactId>spring-ai-starter-tool-search-advisor</artifactId>
+    </dependency>
+    ```
+
+    `application.yml` 追加配置：
+    
+    ```yaml
+    spring:
+      ai:
+        chat:
+          client:
+            tool-search-advisor:
+              enabled: true
+              tool-index-type: lucene
+              max-results: 5
+              reference-tool-name-accumulation: false
+              session-id-key-name: toolSearchSessionId
+              lucene:
+                min-score-threshold: 0.25
+              eviction:
+                lru-max-sessions: 1000
+                ttl: 30m
+    ```
+
+    使用 Spring Boot 自动配置的 `ChatClient.Builder`（不是直接调用 `ChatClient.builder(chatModel)` 绕过自动配置）：
+
+    ```java
+    import org.springframework.ai.chat.client.ChatClient;
+    import org.springframework.ai.mcp.SyncMcpToolCallbackProvider;
+    import org.springframework.context.annotation.Bean;
+    import org.springframework.context.annotation.Configuration;
+
+    @Configuration(proxyBeanMethods = false)
+    class ToolSearchConfiguration {
+        @Bean
+        ChatClient toolSearchChatClient(
+                ChatClient.Builder builder,
+                SyncMcpToolCallbackProvider mcpTools) {
+
+            return builder
+                    .defaultTools(mcpTools) // 保留 Provider，按请求取得可用回调。
+                    .build();             // 自动配置使用 ToolSearchToolCallingAdvisor。
+        }
+    }
+    ```
+
+    调用时，必须提供索引会话标识：
+
+    ```java
+    static String ask(ChatClient client, String sessionId, String question) {
+        return client.prompt()
+                .user(question)
+                .advisors(a -> a.param("toolSearchSessionId", sessionId))
+                .call()
+                .content();
+    }
+    ```
+
+    这里自定义了 `toolSearchSessionId`，只是为了单独展示工具索引会话的传递。如果已经使用 `SessionAdvisors`，也可以保持默认键并复用框架传入的会话标识。真实项目应由后端验证会话归属，不应使用未经校验的前端 ID 作为权限依据。以上是可信、共用工具目录的装配示例；不同身份拥有不同工具时，应按本次身份选择工具来源或先过滤候选，不能把所有私有工具无条件注册为默认工具。[自动配置与会话隔离](https://docs.spring.io/spring-ai/reference/api/tools/tool-search-tool.html)
+
+    如果需要自行构建 Advisor，也可以不启用上述自动配置，改为引入 `spring-ai-tool-search-advisor`（Lucene 等检索依赖按需引入）并显式装配：
+
+    ```java
+    import org.springframework.ai.chat.client.ChatClient;
+    import org.springframework.ai.chat.client.advisor.toolsearch.ToolSearchToolCallingAdvisor;
+    import org.springframework.ai.chat.model.ChatModel;
+    import org.springframework.ai.mcp.SyncMcpToolCallbackProvider;
+    import org.springframework.ai.tool.toolsearch.LuceneToolIndex;
+    import org.springframework.ai.tool.toolsearch.ToolIndex;
+
+    static ChatClient build(ChatModel model, SyncMcpToolCallbackProvider mcpTools) {
+        ToolIndex index = new LuceneToolIndex();
+
+        var advisor = ToolSearchToolCallingAdvisor.builder()
+                .toolIndex(index)
+                .maxResults(5)
+                .referenceToolNameAccumulation(false)
+                .sessionIdKeyName("toolSearchSessionId")
+                .build();
+
+        return ChatClient.builder(model)
+                .defaultTools(mcpTools)
+                .defaultAdvisors(advisor) // 这是 ToolCallingAdvisor 的替代实现。
+                .build();
+    }
+    ```
+
+    自动配置与手动构建是两条可替换的方案，不需要同时添加普通的 `ToolCallingAdvisor`。使用 Spring AI 2.1.0 文档提供的 Builder 参数即可。这里的代码给出装配逻辑，模型凭据、实际 MCP 连接、身份认证等沿用宿主原有配置。[手动构建示例](https://docs.spring.io/spring-ai/reference/guides/dynamic-tool-search.html)
+
+2. 配置与索引生命周期 · 防止工具集合越用越大
+
+    以下键均位于 `spring.ai.chat.client.tool-search-advisor` 下。
+
+    | 配置项 | 框架默认值 | 作用 |
+    |---|---|---|
+    | `enabled` | `false` | 启用工具检索 Advisor。 |
+    | `tool-index-type` | `regex` | 选择索引实现；应用自行提供的 `ToolIndex` Bean 优先。 |
+    | `max-results` | `null` | 设置每次工具搜索的候选数量；未指定时允许模型选择，内置说明提示 5。这里不是整个任务的调用次数限制。 |
+    | `reference-tool-name-accumulation` | `true` | 是否把消息中历次工具搜索命中的名称累积起来。设为 `false` 时，以最近一次搜索批次的命中结果为准。 |
+    | `session-id-key-name` | `chat_memory_conversation_id` | 从 Advisor context 读取会话标识使用的键。 |
+    | `system-message-suffix` | `null`（使用内置模板） | 指导模型如何使用搜索工具。 |
+    | `advisor-order` | `HIGHEST_PRECEDENCE + 300` | 工具检索 Advisor 在调用链中的默认顺序。 |
+    | `lucene.min-score-threshold` | `0.25` | Lucene 检索最低分；该分数不是概率。 |
+    | `decision.applicability-threshold` | `0.5` | 决策索引判断是否存在适用工具的阈值。 |
+    | `decision.minimum-relevance` | `0.0` | 决策索引保留候选的最低相关性概率。 |
+    | `eviction.lru-max-sessions` | `1000` | LRU 保留的活跃会话索引数量上限。 |
+    | `eviction.ttl` | `null` | 可选空闲淘汰时间，例如 `30m`；设定后结合 LRU 和 TTL 策略。 |
+
+    这里配置的 5 个候选并不是整个任务中最多存在 5 个工具。模型可以发起多次搜索，一批并行搜索也可能各自返回候选。默认累积模式还会保留较早搜索命中的工具，使模型可见集合再次增长。设为 `false` 有利于控制窗口，但也可能让较早发现、后续仍需要的工具退出可用集合，需要再次搜索。还要单独限制总工具调用次数和整轮 Token 预算。
+
+    Spring AI 2.1.0 的实现对每个会话缓存工具索引。每次初始化根据候选工具的名称及摘要计算指纹，发生变化才清理旧索引并重新建立。索引复用并不意味着 MCP 工具目录永不刷新，也不意味着把某一用户的 `ToolCallback` 缓存到其他会话。回调映射在请求中维护，索引与调用身份是不同概念。[2.1.0 Advisor 源码](https://github.com/spring-projects/spring-ai/blob/v2.1.0/advisors/spring-ai-tool-search-advisor/src/main/java/org/springframework/ai/chat/client/advisor/toolsearch/ToolSearchToolCallingAdvisor.java)
+
+    默认的 `LruEvictionStrategy` 最多保留 1,000 个会话索引；还可以使用 `TtlEvictionStrategy`、`CompositeEvictionStrategy`、`AlwaysEvictStrategy` 或 `NeverEvictStrategy`。框架按请求访问触发淘汰判断，应用可通过 `advisor.evictSession(sessionId)` 主动释放索引。例如用户退出、会话被删除时，调用方可以同步清理相应索引。大规模部署时还要考虑每个会话重复索引的 CPU、内存和向量化成本，可自行构建共享工具描述索引并实施请求级权限隔离。[索引淘汰配置](https://docs.spring.io/spring-ai/reference/api/tools/tool-search-tool.html#_index_eviction)
+
+    
